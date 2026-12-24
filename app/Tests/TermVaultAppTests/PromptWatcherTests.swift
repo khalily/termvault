@@ -1,0 +1,125 @@
+import Foundation
+import XCTest
+@testable import TermVaultCore
+
+final class PromptWatcherTests: XCTestCase {
+    func testParseTmuxClientsOutputMapsActiveClientTTY() {
+        let output = """
+        /dev/ttys004\t%12\t/dev/ttys008\tkinit\t88166\tdev-host
+        /dev/ttys009\t%15\t/dev/ttys002\tzsh\t29492\twork
+        """
+        let matched = TTYInspector.parseTmuxClientOutput(output, clientTTY: "/dev/ttys004")
+        XCTAssertNotNil(matched)
+        XCTAssertEqual(matched?.paneID, "%12")
+        XCTAssertEqual(matched?.paneTTY, "/dev/ttys008")
+        XCTAssertEqual(matched?.currentCommand, "kinit")
+        XCTAssertEqual(matched?.panePID, 88166)
+
+        XCTAssertNil(TTYInspector.parseTmuxClientOutput(output, clientTTY: "/dev/ttys999"))
+    }
+
+    func testParseProcessTableAndAncestorLookup() {
+        let psOutput = """
+        14128     1 ??       S    /Applications/Ghostty.app/Contents/MacOS/ghostty /Applications/Ghostty.app/Contents/MacOS/ghostty
+        14131 14128 ttys000  Ss   /usr/bin/login /usr/bin/login -flp alice
+        14138 14131 ttys000  S    -/bin/zsh -/bin/zsh
+        14999 14138 ttys000  S+   kinit kinit
+        14134 14128 ttys004  Ss   /usr/bin/login /usr/bin/login -flp alice
+        14137 14134 ttys004  S    -/bin/zsh -/bin/zsh
+        14267 14137 ttys004  S+   tmux tmux a
+        14966     1 ??       Ss   tmux tmux
+        88166 14966 ttys008  Ss   -zsh -zsh
+        14073 88166 ttys008  S+   kinit kinit
+        """
+        let rows = TTYInspector.parseProcessTable(psOutput)
+        XCTAssertEqual(rows.count, 10)
+        XCTAssertTrue(TTYInspector.isDescendant(pid: 14999, of: 14128, rows: rows))
+        XCTAssertTrue(TTYInspector.isDescendant(pid: 14267, of: 14128, rows: rows))
+        XCTAssertFalse(TTYInspector.isDescendant(pid: 14073, of: 14128, rows: rows))
+
+        let directFg = TTYInspector.foregroundProcess(onTTY: "/dev/ttys000", rows: rows)
+        XCTAssertEqual(directFg?.pid, 14999)
+        XCTAssertEqual(directFg?.args, "kinit")
+
+        let tmuxPaneFg = TTYInspector.foregroundProcess(onTTY: "/dev/ttys008", rows: rows)
+        XCTAssertEqual(tmuxPaneFg?.pid, 14073)
+        XCTAssertEqual(tmuxPaneFg?.args, "kinit")
+    }
+
+    func testMatchesPasswordPromptLinePositiveAndNegative() {
+        let positives = [
+            "alice@EXAMPLE.COM's Password:",
+            "[sudo] password for alice:",
+            "Enter passphrase for key '/Users/alice/.ssh/id_rsa':",
+            "Verification code:",
+            "OTP:",
+            "2FA code: ",
+            "请输入密码："
+        ]
+        for line in positives {
+            XCTAssertTrue(TTYInspector.matchesPasswordPromptLine(line), "expected match for: \(line)")
+        }
+
+        let negatives = [
+            "root@host:~#",
+            "ls -la",
+            "vim foo.go",
+            "password = \"abc\"",
+            "export PASSWORD=secret",
+            "Checking password strength... OK"
+        ]
+        for line in negatives {
+            XCTAssertFalse(TTYInspector.matchesPasswordPromptLine(line), "expected NO match for: \(line)")
+        }
+    }
+
+    func testPromptTriggerGateEdgeTriggeredAndResets() {
+        var gate = PromptTriggerGate()
+
+        XCTAssertTrue(gate.evaluate(promptKey: "direct|/dev/ttys008|14073"))
+        XCTAssertFalse(gate.evaluate(promptKey: "direct|/dev/ttys008|14073"))
+
+        gate.markHandled(promptKey: "direct|/dev/ttys008|14073")
+        XCTAssertFalse(gate.evaluate(promptKey: "direct|/dev/ttys008|14073"))
+
+        XCTAssertTrue(gate.evaluate(promptKey: "tmux-remote|%10|otp-hash-1"))
+        XCTAssertFalse(gate.evaluate(promptKey: "tmux-remote|%10|otp-hash-1"))
+
+        XCTAssertFalse(gate.evaluate(promptKey: nil))
+        XCTAssertTrue(gate.evaluate(promptKey: "direct|/dev/ttys008|14073"))
+    }
+
+    func testTmuxInjectorRoundTripIsolatedServer() throws {
+        guard TTYInspector.findTmuxExecutable() != nil else {
+            throw XCTSkip("tmux not installed")
+        }
+        let socketName = "tv-unit-test-\(getpid())"
+        let outFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tv-tmux-inject-\(getpid()).txt").path
+        defer {
+            _ = try? TmuxInjector.runTmux(["-L", socketName, "kill-server"])
+            try? FileManager.default.removeItem(atPath: outFile)
+        }
+
+        let startRes = try TmuxInjector.runTmux([
+            "-L", socketName, "new-session", "-d", "-s", "t",
+            "cat > \(outFile)"
+        ])
+        XCTAssertEqual(startRes.status, 0, startRes.stderr)
+        let paneOut = try TmuxInjector.runTmux(["-L", socketName, "list-panes", "-a", "-F", "#{pane_id}"])
+        let paneID = paneOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertFalse(paneID.isEmpty)
+
+        XCTAssertTrue(TmuxInjector.paneExists(id: paneID, socketName: socketName))
+        let secret = "p@ss\"'\\$()!"
+        try TmuxInjector.sendText(secret, toPaneID: paneID, socketName: socketName)
+        try TmuxInjector.sendKey("enter", toPaneID: paneID, socketName: socketName)
+        // Send Ctrl-D so cat flushes and exits cleanly.
+        _ = try TmuxInjector.runTmux(["-L", socketName, "send-keys", "-t", paneID, "C-d"])
+        usleep(200_000)
+
+        let written = try String(contentsOfFile: outFile, encoding: .utf8)
+        XCTAssertEqual(written, secret + "\n")
+        XCTAssertFalse(written.contains("\u{1b}[200~"))
+    }
+}

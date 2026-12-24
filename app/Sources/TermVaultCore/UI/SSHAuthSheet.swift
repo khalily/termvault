@@ -1,0 +1,156 @@
+import AppKit
+import SwiftUI
+
+private final class SSHAuthPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+public final class SSHAuthPanelController {
+    private let model: AppModel
+    private var panel: SSHAuthPanel?
+
+    public init(model: AppModel) {
+        self.model = model
+    }
+
+    public func show() {
+        if panel == nil {
+            let hosting = NSHostingView(rootView: SSHAuthSheetView(model: model))
+            hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 270)
+            let p = SSHAuthPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 270),
+                styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            p.level = .modalPanel
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.backgroundColor = .clear
+            p.isOpaque = false
+            p.hasShadow = true
+            p.isMovableByWindowBackground = true
+            p.contentView = hosting
+            panel = p
+        }
+        if let p = panel, let screen = NSScreen.main {
+            let sf = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: sf.midX - p.frame.width / 2, y: sf.midY - p.frame.height / 2 + 80))
+            p.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    public func hide() {
+        panel?.orderOut(nil)
+    }
+}
+
+public struct SSHAuthSheetView: View {
+    @ObservedObject var model: AppModel
+    @State private var masterPassword = ""
+
+    public init(model: AppModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        ZStack {
+            VisualEffectView(material: .popover, blendingMode: .behindWindow)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.2), lineWidth: 1)
+                )
+
+            if let req = model.activeSSHAuth {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.purple.opacity(0.2))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "key.horizontal.fill")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(.purple)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("SSH 签名授权请求")
+                                .font(.system(size: 15, weight: .bold))
+                            Text(req.callerApp.isEmpty ? "OpenSSH 客户端" : "来自 \(req.callerApp)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        detailRow("密钥", req.keyTitle)
+                        detailRow("指纹", req.fingerprint, monospaced: true)
+                        detailRow("命令", req.callerCommand.isEmpty ? "pid \(req.callerPID)" : req.callerCommand, monospaced: true)
+                    }
+                    .padding(10)
+                    .background(Color.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+                    if req.vaultLocked && !model.touchIDConfigured {
+                        SecureField("输入 terminal.kdbx 主密码解锁并授权", text: $masterPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                model.approveActiveSSHAuthManually(masterPassword: masterPassword)
+                                masterPassword = ""
+                            }
+                    }
+
+                    if let err = model.unlockError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    HStack {
+                        Button("拒绝", role: .cancel) {
+                            masterPassword = ""
+                            model.denyActiveSSHAuth()
+                        }
+                        .keyboardShortcut(.escape, modifiers: [])
+
+                        Spacer()
+
+                        if model.touchIDConfigured {
+                            Button {
+                                Task { await model.approveActiveSSHAuthWithTouchID() }
+                            } label: {
+                                Label("Touch ID 授权", systemImage: "touchid")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.return, modifiers: [])
+                        } else {
+                            Button("允许") {
+                                model.approveActiveSSHAuthManually(masterPassword: masterPassword)
+                                masterPassword = ""
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.return, modifiers: [])
+                        }
+                    }
+                }
+                .padding(18)
+            }
+        }
+        .frame(width: 420, height: 270)
+    }
+
+    private func detailRow(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11, design: monospaced ? .monospaced : .default))
+                .lineLimit(2)
+                .textSelection(.enabled)
+        }
+    }
+}

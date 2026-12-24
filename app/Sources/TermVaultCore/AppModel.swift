@@ -1,0 +1,867 @@
+import AppKit
+import Foundation
+import SwiftUI
+import os.log
+
+public enum SidebarSection: String, CaseIterable, Identifiable, Hashable {
+    case all = "全部"
+    case favorites = "收藏"
+    case passwords = "终端密码"
+    case sshKeys = "SSH 密钥"
+    case trash = "回收站"
+
+    public var id: String { rawValue }
+    public var systemImage: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .favorites: return "star.fill"
+        case .passwords: return "terminal.fill"
+        case .sshKeys: return "key.horizontal.fill"
+        case .trash: return "trash"
+        }
+    }
+}
+
+public struct ToastMessage: Equatable, Identifiable {
+    public let id = UUID()
+    public let text: String
+    public let isWarning: Bool
+}
+
+@MainActor
+public final class AppModel: ObservableObject {
+    private let logger = Logger(subsystem: TermVaultIdentifiers.logSubsystem, category: "AppModel")
+
+    public let core: VaultCoreClient
+    public let bioStore: BiometricKeyStore
+    public let coordinator: ICloudVaultCoordinator
+    public let hotKey = HotKeyManager()
+    public let promptWatcher = TerminalPromptWatcher()
+    public var autoLock: AutoLockManager!
+    private let sequenceExecutor = SequenceExecutor.liveGhostty()
+    private let tmuxExecutor = SequenceExecutor.liveTmux()
+
+    @Published public var status: VaultStatus?
+    @Published public var entries: [EntrySummary] = []
+    @Published public var selectedSection: SidebarSection = .all
+    @Published public var selectedEntryID: String?
+    @Published public var selectedSecret: EntrySecret?
+    @Published public var selectedPublicKey: PublicKeyInfo?
+    @Published public var searchText: String = ""
+
+    @Published public var vaultPath: String
+    @Published public var keyFilePath: String = ""
+    @Published public var unlockError: String?
+    @Published public var isBusy: Bool = false
+
+    @Published public var syncState: ICloudSyncState = .idle
+    @Published public var conflictURLs: [URL] = []
+    @Published public var backups: [VaultBackupFile] = []
+
+    @Published public var autoLockMinutes: Int
+    @Published public var sshPolicy: String
+    @Published public var quickAccessCombo: HotKeyCombo
+    @Published public var showDockIcon: Bool
+    @Published public var autoPopOnPasswordPrompt: Bool
+
+    @Published public var toast: ToastMessage?
+    @Published public var lastCapturedTerminal: GhosttyTerminalInfo?
+    @Published public var activeSSHAuth: SSHAuthRequest?
+    @Published public var lockRemainingSeconds: Int?
+    @Published public var totpTick: Int = 0
+    @Published public var isQuickAccessVisible: Bool = false
+    @Published public var isMainWindowVisible: Bool = false
+    @Published public var hudSessionID: UUID = UUID()
+
+    private var activePromptKey: String?
+
+    // In-memory master password cache ONLY while unlocked for external iCloud reload.
+    private var activeMasterPassword: String?
+    private var quickAccessController: QuickAccessPanelController?
+    private var sshAuthController: SSHAuthPanelController?
+    private var sshAuthContinuation: CheckedContinuation<AuthCallbackResponse, Never>?
+    private var tickTimer: Timer?
+    private var toastClearTask: Task<Void, Never>?
+
+    public var isUnlocked: Bool { status?.unlocked ?? false }
+    public var touchIDConfigured: Bool { bioStore.isConfigured }
+    public var touchIDTier: BiometricTier { bioStore.activeTier }
+
+    public init() {
+        let defaults = UserDefaults.standard
+        let savedVault = defaults.string(forKey: "tv.vaultPath") ?? ICloudVaultCoordinator.defaultVaultPath
+        self.vaultPath = savedVault
+        self.keyFilePath = defaults.string(forKey: "tv.keyFilePath") ?? ""
+        self.autoLockMinutes = defaults.object(forKey: "tv.autoLockMinutes") as? Int ?? 15
+        self.sshPolicy = defaults.string(forKey: "tv.sshPolicy") ?? "session"
+        self.showDockIcon = defaults.object(forKey: "tv.showDockIcon") as? Bool ?? true
+        self.autoPopOnPasswordPrompt = defaults.object(forKey: "tv.autoPopOnPasswordPrompt") as? Bool ?? true
+        if let comboData = defaults.data(forKey: "tv.quickAccessCombo"),
+           let decoded = try? JSONDecoder().decode(HotKeyCombo.self, from: comboData) {
+            self.quickAccessCombo = decoded
+        } else {
+            self.quickAccessCombo = .defaultQuickAccess
+        }
+
+        self.core = VaultCoreClient()
+        self.bioStore = BiometricKeyStore()
+        self.coordinator = ICloudVaultCoordinator(vaultPath: savedVault)
+
+        self.autoLock = AutoLockManager(timeoutMinutes: self.autoLockMinutes) { [weak self] in
+            Task { @MainActor in
+                await self?.lockVault()
+            }
+        }
+
+        self.quickAccessController = QuickAccessPanelController(model: self)
+        self.sshAuthController = SSHAuthPanelController(model: self)
+
+        wireCallbacks()
+        startEngine()
+        startTickTimer()
+        refreshBackups()
+    }
+
+    private func wireCallbacks() {
+        core.onVaultChanged = { [weak self] newStatus in
+            guard let self else { return }
+            self.status = newStatus
+            Task { @MainActor in
+                if newStatus.unlocked {
+                    await self.refreshEntries()
+                } else {
+                    self.entries = []
+                    self.selectedSecret = nil
+                    self.activeMasterPassword = nil
+                }
+            }
+        }
+
+        core.onSSHAuthRequest = { [weak self] req in
+            guard let self else { return AuthCallbackResponse(approved: false) }
+            return await self.handleSSHAuthRequest(req)
+        }
+
+        core.onCLIUnlockRequest = { [weak self] req in
+            guard let self else { return AuthCallbackResponse(approved: false) }
+            return await self.handleCLIUnlockRequest(req)
+        }
+
+        coordinator.onExternalChange = { [weak self] in
+            guard let self else { return }
+            self.refreshBackups()
+            if self.isUnlocked, let pw = self.activeMasterPassword {
+                Task { @MainActor in
+                    await self.reloadVaultFromDisk(password: pw)
+                }
+            }
+        }
+
+        coordinator.onConflictDetected = { [weak self] urls in
+            guard let self else { return }
+            self.conflictURLs = urls
+            self.syncState = .conflictDetected(count: urls.count)
+        }
+    }
+
+    private func startEngine() {
+        do {
+            try core.start()
+        } catch {
+            logger.error("Failed starting vaultcore: \(error.localizedDescription, privacy: .public)")
+            showToast("核心引擎启动失败: \(error.localizedDescription)", isWarning: true)
+            return
+        }
+
+        if FileManager.default.fileExists(atPath: vaultPath) {
+            coordinator.startMonitoring()
+            syncState = .idle
+        } else {
+            syncState = .missingVault
+        }
+
+        registerQuickAccessHotKey()
+        configurePromptWatcher()
+
+        Task { @MainActor in
+            if let st = try? await core.status() {
+                self.status = st
+            }
+            try? await core.setSSHPolicy(self.sshPolicy)
+        }
+    }
+
+    private func configurePromptWatcher() {
+        promptWatcher.isEnabled = autoPopOnPasswordPrompt
+        promptWatcher.shouldSuppressPolling = { [weak self] in
+            guard let self else { return true }
+            return self.isQuickAccessVisible || self.activeSSHAuth != nil
+        }
+        promptWatcher.onPromptDetected = { [weak self] term, promptKey in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.presentQuickAccessForDetectedPrompt(term, promptKey: promptKey)
+            }
+        }
+        promptWatcher.start()
+        TVLog.info("AppModel", "TermVault initialized vaultPath=\(vaultPath) touchID=\(bioStore.activeTier.rawValue) autoPop=\(autoPopOnPasswordPrompt)")
+    }
+
+    public func updateAutoPopOnPasswordPrompt(_ enabled: Bool) {
+        autoPopOnPasswordPrompt = enabled
+        UserDefaults.standard.set(enabled, forKey: "tv.autoPopOnPasswordPrompt")
+        promptWatcher.isEnabled = enabled
+    }
+
+    private func startTickTimer() {
+        tickTimer?.invalidate()
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                guard self.isQuickAccessVisible || self.isMainWindowVisible else { return }
+                self.totpTick &+= 1
+                self.lockRemainingSeconds = self.isUnlocked ? self.autoLock.remainingSeconds : nil
+            }
+        }
+    }
+
+    public func registerQuickAccessHotKey() {
+        hotKey.register(combo: quickAccessCombo) { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.toggleQuickAccessHUD()
+            }
+        }
+    }
+
+    public func updateQuickAccessHotKey(_ combo: HotKeyCombo) {
+        quickAccessCombo = combo
+        if let data = try? JSONEncoder().encode(combo) {
+            UserDefaults.standard.set(data, forKey: "tv.quickAccessCombo")
+        }
+        registerQuickAccessHotKey()
+    }
+
+    public func updateAutoLockMinutes(_ minutes: Int) {
+        autoLockMinutes = minutes
+        UserDefaults.standard.set(minutes, forKey: "tv.autoLockMinutes")
+        autoLock.updateTimeout(minutes: minutes)
+    }
+
+    public func updateSSHPolicy(_ policy: String) {
+        sshPolicy = policy
+        UserDefaults.standard.set(policy, forKey: "tv.sshPolicy")
+        Task { try? await core.setSSHPolicy(policy) }
+    }
+
+    public func updateVaultPath(_ path: String) {
+        vaultPath = path
+        UserDefaults.standard.set(path, forKey: "tv.vaultPath")
+        coordinator.updateVaultPath(path)
+        syncState = FileManager.default.fileExists(atPath: path) ? .idle : .missingVault
+        refreshBackups()
+    }
+
+    public func updateKeyFilePath(_ path: String) {
+        keyFilePath = path
+        UserDefaults.standard.set(path, forKey: "tv.keyFilePath")
+    }
+
+    public func updateShowDockIcon(_ show: Bool) {
+        showDockIcon = show
+        UserDefaults.standard.set(show, forKey: "tv.showDockIcon")
+        NSApp.setActivationPolicy(show ? .regular : .accessory)
+    }
+
+    public func showToast(_ text: String, isWarning: Bool = false) {
+        toast = ToastMessage(text: text, isWarning: isWarning)
+        toastClearTask?.cancel()
+        toastClearTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if !Task.isCancelled {
+                self.toast = nil
+            }
+        }
+    }
+
+    // MARK: - Unlock / Lock / Biometrics
+
+    public func unlockWithPassword(_ password: String, enableTouchID: Bool = false) async -> Bool {
+        guard !password.isEmpty else {
+            unlockError = "请输入主密码"
+            return false
+        }
+        isBusy = true
+        unlockError = nil
+        defer { isBusy = false }
+
+        do {
+            let st = try await core.openVault(path: vaultPath, password: password, keyFilePath: keyFilePath)
+            self.status = st
+            self.activeMasterPassword = password
+            self.syncState = .synced(Date())
+            self.autoLock.recordActivity()
+            if enableTouchID {
+                do {
+                    try bioStore.saveMasterPassword(password)
+                    showToast("已启用 Touch ID 快速解锁（\(bioStore.activeTier.rawValue)）")
+                } catch {
+                    showToast("密码已解锁，但 Touch ID 启用失败: \(error.localizedDescription)", isWarning: true)
+                }
+            }
+            await refreshEntries()
+            return true
+        } catch {
+            unlockError = error.localizedDescription
+            logger.error("Vault unlock failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    @discardableResult
+    public func unlockWithTouchID(reason: String = "解锁 TermVault 终端密码库") async -> Bool {
+        guard bioStore.isConfigured else { return false }
+        isBusy = true
+        unlockError = nil
+        defer { isBusy = false }
+
+        do {
+            let pw = try await bioStore.unlockMasterPassword(reason: reason)
+            return await unlockWithPassword(pw, enableTouchID: false)
+        } catch {
+            unlockError = "Touch ID 未通过，可输入主密码解锁"
+            logger.info("Touch ID unlock cancelled/failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    public func enableTouchIDForCurrentSession() {
+        guard let pw = activeMasterPassword else {
+            showToast("请先解锁数据库", isWarning: true)
+            return
+        }
+        do {
+            try bioStore.saveMasterPassword(pw)
+            objectWillChange.send()
+            showToast("已绑定 Touch ID（\(bioStore.activeTier.rawValue)）")
+        } catch {
+            showToast("绑定失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    public func disableTouchID() {
+        bioStore.clear()
+        objectWillChange.send()
+        showToast("已清除 Touch ID 密钥缓存")
+    }
+
+    public func lockVault() async {
+        activeMasterPassword = nil
+        selectedSecret = nil
+        selectedPublicKey = nil
+        selectedEntryID = nil
+        entries = []
+        quickAccessController?.hide()
+        do {
+            status = try await core.lockVault()
+        } catch {
+            logger.error("lockVault error: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func reloadVaultFromDisk(password: String) async {
+        do {
+            let st = try await core.openVault(path: vaultPath, password: password, keyFilePath: keyFilePath)
+            status = st
+            syncState = .synced(Date())
+            await refreshEntries()
+            showToast("已同步 iCloud 最新变更")
+        } catch {
+            syncState = .error(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Entries CRUD
+
+    public func refreshEntries() async {
+        guard isUnlocked else {
+            entries = []
+            return
+        }
+        do {
+            let list = try await core.listEntries(includeRecycleBin: true)
+            self.entries = list
+            if let sel = selectedEntryID {
+                await loadSelectedDetail(uuid: sel)
+            }
+        } catch {
+            logger.error("refreshEntries failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    public func loadSelectedDetail(uuid: String) async {
+        selectedEntryID = uuid
+        guard isUnlocked else { return }
+        do {
+            let sec = try await core.getEntrySecret(uuid: uuid)
+            self.selectedSecret = sec
+            if sec.kind == "ssh_key" {
+                self.selectedPublicKey = try? await core.getPublicKey(uuid: uuid)
+            } else {
+                self.selectedPublicKey = nil
+            }
+        } catch {
+            logger.error("loadSelectedDetail failed uuid=\(uuid, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    public var filteredEntries: [EntrySummary] {
+        let bySection = entries.filter { entry in
+            switch selectedSection {
+            case .all: return !entry.inRecycleBin
+            case .favorites: return !entry.inRecycleBin && entry.favorite
+            case .passwords: return !entry.inRecycleBin && !entry.isSSHKey
+            case .sshKeys: return !entry.inRecycleBin && entry.isSSHKey
+            case .trash: return entry.inRecycleBin
+            }
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return bySection }
+        return bySection.filter { e in
+            e.title.lowercased().contains(q)
+                || e.username.lowercased().contains(q)
+                || e.url.lowercased().contains(q)
+                || e.tagList.contains(where: { $0.lowercased().contains(q) })
+        }
+    }
+
+    public func savePasswordEntry(_ payload: UpsertPasswordPayload) async throws {
+        autoLock.recordActivity()
+        let saved = try await coordinator.coordinateWrite {
+            try await core.upsertPassword(payload)
+        }
+        syncState = .synced(Date())
+        refreshBackups()
+        await refreshEntries()
+        await loadSelectedDetail(uuid: saved.uuid)
+        showToast("已保存 \(saved.title)")
+    }
+
+    public func saveSSHKeyEntry(_ payload: UpsertSSHKeyPayload) async throws {
+        autoLock.recordActivity()
+        let saved = try await coordinator.coordinateWrite {
+            try await core.upsertSSHKey(payload)
+        }
+        status = try? await core.status()
+        syncState = .synced(Date())
+        refreshBackups()
+        await refreshEntries()
+        await loadSelectedDetail(uuid: saved.uuid)
+        showToast("已保存 SSH 密钥 \(saved.title)")
+    }
+
+    public func generateSSHKey(_ payload: GenerateSSHKeyPayload) async throws -> GenerateSSHKeyResult {
+        autoLock.recordActivity()
+        let res = try await coordinator.coordinateWrite {
+            try await core.generateSSHKey(payload)
+        }
+        status = try? await core.status()
+        syncState = .synced(Date())
+        refreshBackups()
+        await refreshEntries()
+        await loadSelectedDetail(uuid: res.entry.uuid)
+        ConcealedPasteboard.shared.copyPublic(res.publicKey)
+        showToast("已生成并复制公钥: \(res.entry.title)")
+        return res
+    }
+
+    public func deleteEntry(uuid: String) async {
+        autoLock.recordActivity()
+        do {
+            try await coordinator.coordinateWrite {
+                try await core.deleteEntry(uuid: uuid)
+            }
+            if selectedEntryID == uuid {
+                selectedEntryID = nil
+                selectedSecret = nil
+                selectedPublicKey = nil
+            }
+            syncState = .synced(Date())
+            refreshBackups()
+            await refreshEntries()
+            showToast("已移入回收站")
+        } catch {
+            showToast("删除失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    public func restoreEntry(uuid: String) async {
+        autoLock.recordActivity()
+        do {
+            try await coordinator.coordinateWrite {
+                try await core.restoreEntry(uuid: uuid)
+            }
+            syncState = .synced(Date())
+            refreshBackups()
+            await refreshEntries()
+            showToast("已恢复条目")
+        } catch {
+            showToast("恢复失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    // MARK: - Backup & Conflict Merge
+
+    public func triggerICloudBackup() async {
+        guard isUnlocked else {
+            showToast("请先解锁数据库后再备份", isWarning: true)
+            return
+        }
+        let dst = coordinator.nextICloudBackupDestination()
+        do {
+            try await core.backupSnapshot(destination: dst)
+            coordinator.pruneBackups(in: coordinator.iCloudBackupDir, keep: 10)
+            refreshBackups()
+            showToast("已备份到 iCloud Drive/Vault/Backups")
+        } catch {
+            showToast("备份失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    public func refreshBackups() {
+        backups = coordinator.listBackups()
+        conflictURLs = coordinator.unresolvedConflictURLs()
+        if !conflictURLs.isEmpty {
+            syncState = .conflictDetected(count: conflictURLs.count)
+        }
+    }
+
+    public func mergeConflict(_ url: URL) async {
+        guard isUnlocked else {
+            showToast("请先解锁数据库后再合并冲突", isWarning: true)
+            return
+        }
+        do {
+            let report = try await coordinator.coordinateWrite {
+                try await core.mergeConflictFile(conflictPath: url.path)
+            }
+            coordinator.markConflictResolved(url)
+            refreshBackups()
+            await refreshEntries()
+            syncState = .synced(Date())
+            showToast("已无损合并：新增 \(report.added) / 更新 \(report.updated) / 保留历史 \(report.conflictsPreserved)")
+        } catch {
+            showToast("合并失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    // MARK: - Quick Access HUD & Injection
+
+    public func toggleQuickAccessHUD() async {
+        if quickAccessController?.isVisible == true {
+            closeQuickAccessHUD()
+            return
+        }
+        // Capture frontmost terminal context via pure kernel TTY inspection BEFORE showing HUD.
+        if let frontApp = NSWorkspace.shared.frontmostApplication,
+           TTYInspector.isSupportedTerminal(bundleID: frontApp.bundleIdentifier, name: frontApp.localizedName) {
+            lastCapturedTerminal = TTYInspector.inspectFrontmostTerminalForHUD(
+                frontAppPID: frontApp.processIdentifier,
+                frontAppBundleID: frontApp.bundleIdentifier ?? "",
+                frontAppName: frontApp.localizedName ?? "Terminal"
+            )
+        } else {
+            lastCapturedTerminal = nil
+        }
+
+        quickAccessController?.show()
+
+        if !isUnlocked && bioStore.isConfigured {
+            _ = await unlockWithTouchID(reason: "解锁 TermVault 以使用终端密码")
+        }
+    }
+
+    public func presentQuickAccessForDetectedPrompt(_ terminal: GhosttyTerminalInfo, promptKey: String) async {
+        guard !isQuickAccessVisible else { return }
+        activePromptKey = promptKey
+        lastCapturedTerminal = terminal
+        quickAccessController?.show()
+        if !isUnlocked && bioStore.isConfigured {
+            _ = await unlockWithTouchID(reason: "解锁 TermVault 以填入「\(terminal.foregroundCommand)」密码")
+        }
+    }
+
+    public func closeQuickAccessHUD() {
+        promptWatcher.markHandled(promptKey: activePromptKey)
+        activePromptKey = nil
+        quickAccessController?.hide()
+    }
+
+    public func rankedEntriesForQuickAccess(query: String) -> [EntrySummary] {
+        let active = entries.filter { !$0.inRecycleBin }
+        let contextText = [
+            lastCapturedTerminal?.name ?? "",
+            lastCapturedTerminal?.foregroundCommand ?? ""
+        ].joined(separator: " ").lowercased()
+
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [EntrySummary]
+        if q.isEmpty {
+            filtered = active
+        } else {
+            filtered = active.filter { e in
+                e.title.lowercased().contains(q)
+                    || e.username.lowercased().contains(q)
+                    || e.url.lowercased().contains(q)
+                    || e.tagList.contains(where: { $0.lowercased().contains(q) })
+            }
+        }
+
+        return filtered.sorted { a, b in
+            let sa = contextScore(entry: a, context: contextText)
+            let sb = contextScore(entry: b, context: contextText)
+            if sa != sb { return sa > sb }
+            if a.favorite != b.favorite { return a.favorite }
+            return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
+    }
+
+    private func contextScore(entry: EntrySummary, context: String) -> Int {
+        guard !context.isEmpty else { return 0 }
+        var score = 0
+        let tokens = [entry.title, entry.url] + entry.tagList
+        for tok in tokens {
+            let clean = tok.lowercased()
+                .replacingOccurrences(of: "ssh://", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.count >= 2 && context.contains(clean) {
+                score += 10
+            }
+        }
+        if !entry.isSSHKey { score += 1 }
+        return score
+    }
+
+    public func performQuickAccessPrimaryAction(entry: EntrySummary, otpOnly: Bool = false) async {
+        autoLock.recordActivity()
+        if entry.isSSHKey {
+            await copyPublicKey(entry)
+            closeQuickAccessHUD()
+            return
+        }
+
+        guard let term = lastCapturedTerminal, term.safety.allowsDirectInjection else {
+            // Red state (plain echo) or non-Ghostty: HARD BLOCK injection and concealed-copy instead.
+            if otpOnly {
+                await copyOTP(entry)
+            } else {
+                await copyPassword(entry)
+            }
+            closeQuickAccessHUD()
+            showToast("已拦截自动输入：请确认在密码框后按 ⌘V（30s 自动清空）", isWarning: true)
+            return
+        }
+
+        closeQuickAccessHUD()
+        let mode = otpOnly ? "otp_only" : "default"
+        do {
+            let plan = try await core.getInjectionPlan(uuid: entry.uuid, mode: mode)
+            guard let steps = plan.steps, !steps.isEmpty else {
+                showToast("未生成可注入内容（请检查是否配置了 TOTP）", isWarning: true)
+                return
+            }
+
+            // Tier 1: Local tmux pane injection (zero AppleScript, zero clipboard, zero ^[[200~).
+            if let paneID = term.tmuxPaneID, !paneID.isEmpty {
+                try await tmuxExecutor.execute(steps: steps, terminalID: paneID)
+                reactivateApp(pid: term.appPID)
+                TVLog.info("AppModel", "Injected entry=\(entry.title) via tmux pane=\(paneID)")
+                showToast("已安全注入 \(entry.title)")
+                return
+            }
+
+            // Tier 2: Direct Ghostty AppleScript injection (only prompts TCC once on explicit user Enter).
+            if term.appBundleID == GhosttyBridge.bundleIdentifier, !term.tty.isEmpty {
+                if let ghosttyTermID = try? GhosttyBridge.resolveTerminalID(forTTY: term.tty) {
+                    try await sequenceExecutor.execute(steps: steps, terminalID: ghosttyTermID)
+                    GhosttyBridge.focusTerminal(id: ghosttyTermID)
+                    TVLog.info("AppModel", "Injected entry=\(entry.title) via Ghostty AppleScript tty=\(term.tty)")
+                    showToast("已安全注入 \(entry.title)")
+                    return
+                }
+            }
+
+            // Tier 3: Graceful fallback (Ghostty Quick Terminal / T3 Code / denied Automation) -> concealed clipboard.
+            if otpOnly {
+                await copyOTP(entry)
+            } else {
+                await copyPassword(entry)
+            }
+            reactivateApp(pid: term.appPID)
+            TVLog.info("AppModel", "Fallback concealed copy for entry=\(entry.title) tty=\(term.tty) app=\(term.appBundleID)")
+            showToast("当前窗口不支持直写，已隐匿复制，请直接 ⌘V（30s 自动清空）", isWarning: true)
+        } catch {
+            TVLog.error("AppModel", "Injection failed entry=\(entry.title): \(error.localizedDescription)")
+            if otpOnly {
+                await copyOTP(entry)
+            } else {
+                await copyPassword(entry)
+            }
+            reactivateApp(pid: term.appPID)
+            showToast("直写失败，已改为隐匿复制，请按 ⌘V 粘贴", isWarning: true)
+        }
+    }
+
+    private func reactivateApp(pid: pid_t) {
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
+        app.activate(options: [])
+    }
+
+    public func copyPassword(_ entry: EntrySummary) async {
+        autoLock.recordActivity()
+        do {
+            let sec = try await core.getEntrySecret(uuid: entry.uuid)
+            ConcealedPasteboard.shared.copySecret(sec.password, clearAfterSeconds: 30)
+            showToast("已隐匿复制密码（30s 后清空，Alfred 不记录）")
+        } catch {
+            showToast("复制失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    public func copyOTP(_ entry: EntrySummary) async {
+        autoLock.recordActivity()
+        do {
+            let sec = try await core.getEntrySecret(uuid: entry.uuid)
+            guard let code = sec.totp?.value else {
+                showToast("该条目未配置 TOTP", isWarning: true)
+                return
+            }
+            ConcealedPasteboard.shared.copySecret(code, clearAfterSeconds: 30)
+            showToast("已隐匿复制验证码 \(code)")
+        } catch {
+            showToast("复制验证码失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    public func copyPublicKey(_ entry: EntrySummary) async {
+        autoLock.recordActivity()
+        do {
+            let info = try await core.getPublicKey(uuid: entry.uuid)
+            ConcealedPasteboard.shared.copyPublic(info.authorized)
+            showToast("已复制公钥 \(entry.title)")
+        } catch {
+            showToast("复制公钥失败: \(error.localizedDescription)", isWarning: true)
+        }
+    }
+
+    // MARK: - SSH & CLI Authorization Callbacks
+
+    private func handleSSHAuthRequest(_ req: SSHAuthRequest) async -> AuthCallbackResponse {
+        // Cancel any stale pending request defensively.
+        if let prev = sshAuthContinuation {
+            prev.resume(returning: AuthCallbackResponse(approved: false))
+            sshAuthContinuation = nil
+        }
+
+        return await withCheckedContinuation { cont in
+            self.sshAuthContinuation = cont
+            self.activeSSHAuth = req
+            self.sshAuthController?.show()
+            if self.bioStore.isConfigured {
+                Task { @MainActor in
+                    await self.approveActiveSSHAuthWithTouchID()
+                }
+            }
+        }
+    }
+
+    public func approveActiveSSHAuthWithTouchID() async {
+        guard let req = activeSSHAuth, sshAuthContinuation != nil else { return }
+        if !isUnlocked {
+            do {
+                let pw = try await bioStore.unlockMasterPassword(
+                    reason: "允许 \(req.callerCommand.isEmpty ? "ssh" : req.callerCommand) 使用 SSH 密钥「\(req.keyTitle)」"
+                )
+                let resp = AuthCallbackResponse(
+                    approved: true,
+                    vaultPath: vaultPath,
+                    masterPassword: pw,
+                    keyFilePath: keyFilePath
+                )
+                activeMasterPassword = pw
+                finishSSHAuth(resp)
+            } catch {
+                // Keep sheet open so user can retry or deny or enter master password.
+                unlockError = "Touch ID 未通过，可重试或取消"
+            }
+            return
+        }
+        // Unlocked but policy requires confirmation: run biometric check directly.
+        if bioStore.isBiometryAvailable() {
+            do {
+                try await bioStore.evaluateBiometricsOnly(
+                    reason: "确认允许使用 SSH 密钥「\(req.keyTitle)」"
+                )
+                finishSSHAuth(AuthCallbackResponse(approved: true))
+            } catch {
+                unlockError = "Touch ID 未通过，请点击授权或取消"
+            }
+        } else {
+            finishSSHAuth(AuthCallbackResponse(approved: true))
+        }
+    }
+
+    public func approveActiveSSHAuthManually(masterPassword: String? = nil) {
+        if !isUnlocked, let pw = masterPassword, !pw.isEmpty {
+            activeMasterPassword = pw
+            finishSSHAuth(AuthCallbackResponse(
+                approved: true,
+                vaultPath: vaultPath,
+                masterPassword: pw,
+                keyFilePath: keyFilePath
+            ))
+            return
+        }
+        finishSSHAuth(AuthCallbackResponse(approved: true))
+    }
+
+    public func denyActiveSSHAuth() {
+        finishSSHAuth(AuthCallbackResponse(approved: false))
+    }
+
+    private func finishSSHAuth(_ resp: AuthCallbackResponse) {
+        unlockError = nil
+        activeSSHAuth = nil
+        sshAuthController?.hide()
+        if let cont = sshAuthContinuation {
+            sshAuthContinuation = nil
+            cont.resume(returning: resp)
+        }
+    }
+
+    private func handleCLIUnlockRequest(_ req: CLIUnlockRequest) async -> AuthCallbackResponse {
+        guard bioStore.isConfigured else {
+            return AuthCallbackResponse(approved: false)
+        }
+        do {
+            let pw = try await bioStore.unlockMasterPassword(reason: "允许终端命令「\(req.command)」读取 TermVault")
+            activeMasterPassword = pw
+            return AuthCallbackResponse(
+                approved: true,
+                vaultPath: vaultPath,
+                masterPassword: pw,
+                keyFilePath: keyFilePath
+            )
+        } catch {
+            return AuthCallbackResponse(approved: false)
+        }
+    }
+
+    public func shutdown() {
+        promptWatcher.stop()
+        hotKey.unregister()
+        coordinator.stopMonitoring()
+        tickTimer?.invalidate()
+        core.stop()
+    }
+}

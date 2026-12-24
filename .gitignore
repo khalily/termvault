@@ -1,0 +1,29 @@
+# 构建产物
+build/
+dist/
+core/bin/
+app/.build/
+*.app/
+*.dSYM/
+
+# 本地测试与敏感数据库（严禁提交）
+*.kdbx
+*.keyx
+*.pem
+*.key
+!*.pub
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.sock
+*.log
+.env
+.env.*
+sealed-master.json
+public-keys-cache.json
+
+# macOS 与编辑器临时文件
+.DS_Store
+.swiftpm/
+*.swp
+*~
