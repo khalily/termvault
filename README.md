@@ -1,5 +1,9 @@
 # TermVault
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-informational.svg)](https://www.apple.com/macos/)
+[![CI](https://github.com/khalily/termvault/actions/workflows/ci.yml/badge.svg)](https://github.com/khalily/termvault/actions/workflows/ci.yml)
+
 专为 macOS 终端（Ghostty 优先）打造的原生密码与 SSH 私钥管理工具，直接读写 iCloud Drive 中的 `terminal.kdbx`（KDBX 4.0，与 KeePassXC 100% 零迁移双向兼容）。
 
 ## 核心特性
@@ -16,9 +20,21 @@
 ## 常用命令
 
 ```bash
-make build    # 编译 Go 核心引擎、tv CLI 与签名后的 TermVault.app
-make test     # 运行 Go (-race) 与 Swift 全部单元测试
-make install  # 安装 /Applications/TermVault.app、~/.local/bin/tv 与 LaunchAgent
+make check        # 运行脱敏/格式/vet 门禁与 Go (-race) + Swift 全部单元测试
+make build        # 编译 Go 核心引擎、tv CLI 与签名后的 TermVault.app
+make test         # 仅运行 Go (-race) 与 Swift 全部单元测试
+make fmt          # 使用 gofmt 格式化 Go 代码
+make setup-hooks  # 可选：启用仓库级 .githooks（阻止直提 main、校验提交规范）
+make install      # 安装 /Applications/TermVault.app、~/.local/bin/tv 与 LaunchAgent
 ```
 
 可选环境变量：`TERMVAULT_SIGN_IDENTITY`（指定签名证书或 `-` 强制 ad-hoc）、`TERMVAULT_BUNDLE_ID`（覆盖 `CFBundleIdentifier` 与 `LaunchAgent` label，默认 `io.termvault.app`）、`TERMVAULT_VAULT_PATH`（覆盖默认密码库路径）。
+
+## 参与贡献与开源治理
+
+- [贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md)：GitHub Flow、Conventional Commits、TDD 与代码规范
+- [安全政策（SECURITY.md）](SECURITY.md)：私密漏洞上报流程与安全设计边界
+- [变更日志（CHANGELOG.md）](CHANGELOG.md)：版本变更记录
+- [Agent 开发规范（AGENTS.md）](AGENTS.md)：AI Agent 开发红线与闭环流程
+- [发版手册（docs/RELEASE.md）](docs/RELEASE.md)：版本号同步、Tag 发版与 GitHub 分支保护清单
+- [开源协议（LICENSE）](LICENSE)：MIT License

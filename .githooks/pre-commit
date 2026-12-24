@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+BRANCH="$(git symbolic-ref --quiet --short HEAD || echo "")"
+
+if [ "$BRANCH" = "main" ] && [ "${TERMVAULT_ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+  echo "[pre-commit] 已阻止直接在 main 分支提交（遵循 GitHub Flow）。" >&2
+  echo "[pre-commit] 请先切出特性分支: git checkout -b <type>/<short-slug>" >&2
+  echo "[pre-commit] 若确需紧急豁免，可显式设置 TERMVAULT_ALLOW_MAIN_COMMIT=1。" >&2
+  exit 1
+fi
+
+bash "$ROOT_DIR/scripts/check-hygiene.sh"

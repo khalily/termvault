@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+MSG_FILE="${1:-}"
+
+bash "$ROOT_DIR/scripts/check-hygiene.sh" --check-commit-msg "$MSG_FILE"

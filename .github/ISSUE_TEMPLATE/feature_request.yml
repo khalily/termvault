@@ -1,0 +1,29 @@
+name: 功能建议
+description: 提出新功能、交互改进或兼容增强建议
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 背景与使用场景
+      description: 当前遇到了什么痛点？希望解决什么场景？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 描述你期望的行为、交互或接口形态。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案（可选）
+      description: 是否考虑过其他实现或现有工作流？
+  - type: textarea
+    id: security
+    attributes:
+      label: 安全与隐私影响（可选）
+      description: 如涉及剪贴板、TTY 注入、SSH Agent、Keychain 或 KDBX 格式兼容，请说明潜在影响。

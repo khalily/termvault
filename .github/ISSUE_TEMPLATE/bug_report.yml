@@ -1,0 +1,57 @@
+name: Bug 报告
+description: 反馈程序崩溃、注入异常、KDBX 兼容或同步问题
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提交 Bug 报告！如涉及安全漏洞，请**不要**在此公开披露，请改用 [GitHub Security Advisories](https://github.com/khalily/termvault/security/advisories/new)。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简洁说明发生了什么异常。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 请使用合成测试库或脱敏步骤描述如何稳定复现。
+      placeholder: |
+        1. 打开测试 .kdbx ...
+        2. 在 Ghostty/tmux 执行 ...
+        3. 触发 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: |
+        - macOS 版本：
+        - TermVault 版本（如 0.1.0）：
+        - 终端（Ghostty / iTerm2 / tmux 版本）：
+        - 是否使用 iCloud Drive 同步：
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或截图（可选）
+      description: 粘贴前请务必移除用户名、主机名、路径与任何凭据。
+      render: shell
+  - type: checkboxes
+    id: safety-check
+    attributes:
+      label: 安全与脱敏确认
+      options:
+        - label: 我已确认提交内容、日志与截图中不包含真实密码、私钥、TOTP、`.kdbx` 文件或个人/公司敏感信息。
+          required: true

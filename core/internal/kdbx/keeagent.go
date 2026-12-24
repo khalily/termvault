@@ -26,15 +26,15 @@ type RawNode struct {
 
 // KeeAgentSettings models KeePassXC / KeeAgent's XML attachment format.
 type KeeAgentSettings struct {
-	AllowUseOfSshKey                 bool
-	AddAtDatabaseOpen                bool
-	RemoveAtDatabaseClose            bool
-	UseConfirmConstraintWhenAdding   bool
-	UseLifetimeConstraintWhenAdding  bool
-	LifetimeConstraintDuration       int
-	Location                         KeeAgentLocation
-	unknownElements                  [][]byte
-	rawAttrs                         []xml.Attr
+	AllowUseOfSshKey                bool
+	AddAtDatabaseOpen               bool
+	RemoveAtDatabaseClose           bool
+	UseConfirmConstraintWhenAdding  bool
+	UseLifetimeConstraintWhenAdding bool
+	LifetimeConstraintDuration      int
+	Location                        KeeAgentLocation
+	unknownElements                 [][]byte
+	rawAttrs                        []xml.Attr
 }
 
 func NewDefaultKeeAgentSettings(attachmentName string) KeeAgentSettings {
