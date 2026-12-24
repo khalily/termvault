@@ -23,9 +23,22 @@ import (
 	"github.com/tobischo/gokeepasslib/v3"
 	w "github.com/tobischo/gokeepasslib/v3/wrappers"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
+	"termvault/core/internal/kdbx"
 	"termvault/core/internal/mem"
+	"termvault/core/internal/sshagent"
 )
+
+type sshKeySpec struct {
+	KeyType          string `json:"keyType"`
+	Comment          string `json:"comment"`
+	Passphrase       string `json:"passphrase"`
+	AttachmentName   string `json:"attachmentName"`
+	AddAtOpen        bool   `json:"addAtOpen"`
+	RemoveAtClose    bool   `json:"removeAtClose"`
+	ConfirmBeforeUse bool   `json:"confirmBeforeUse"`
+}
 
 type vaultSpec struct {
 	DatabaseName   string      `json:"databaseName"`
@@ -34,19 +47,22 @@ type vaultSpec struct {
 }
 
 type entrySpec struct {
-	Title            string   `json:"title"`
-	Username         string   `json:"username"`
-	Password         string   `json:"password"`
-	URL              string   `json:"url"`
-	Tags             []string `json:"tags"`
-	Notes            string   `json:"notes"`
-	OTP              string   `json:"otp"`
-	AutoTypeSequence string   `json:"autoTypeSequence"`
+	Title            string      `json:"title"`
+	Username         string      `json:"username"`
+	Password         string      `json:"password"`
+	URL              string      `json:"url"`
+	Tags             []string    `json:"tags"`
+	Notes            string      `json:"notes"`
+	OTP              string      `json:"otp"`
+	AutoTypeSequence string      `json:"autoTypeSequence"`
+	Favorite         bool        `json:"favorite"`
+	InRecycleBin     bool        `json:"inRecycleBin"`
+	SSHKey           *sshKeySpec `json:"sshKey"`
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: tv-e2e-fixture <create-vault|ssh-server> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: tv-e2e-fixture <create-vault|ssh-server|generate-ephemeral-key|ssh-agent-sign> [flags]")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -58,8 +74,16 @@ func main() {
 		if err := runSSHServer(os.Args[2:], os.Stdin, os.Stdout); err != nil {
 			log.Fatalf("[tv-e2e-fixture] ssh-server failed: %v", err)
 		}
+	case "generate-ephemeral-key":
+		if err := runGenerateEphemeralKey(os.Args[2:], os.Stdout); err != nil {
+			log.Fatalf("[tv-e2e-fixture] generate-ephemeral-key failed: %v", err)
+		}
+	case "ssh-agent-sign":
+		if err := runSSHAgentSign(os.Args[2:], os.Stdout); err != nil {
+			log.Fatalf("[tv-e2e-fixture] ssh-agent-sign failed: %v", err)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected create-vault or ssh-server)\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q (expected create-vault, ssh-server, generate-ephemeral-key, or ssh-agent-sign)\n", os.Args[1])
 		os.Exit(2)
 	}
 }
@@ -111,41 +135,6 @@ func createVault(outputPath string, spec vaultSpec) (int, error) {
 
 	root := gokeepasslib.NewGroup()
 	root.Name = "Root"
-
-	for i, item := range spec.Entries {
-		title := strings.TrimSpace(item.Title)
-		if title == "" {
-			return 0, fmt.Errorf("entry[%d]: title is required", i)
-		}
-		pwBytes := []byte(item.Password)
-		entry := gokeepasslib.NewEntry()
-		if len(item.Tags) > 0 {
-			entry.Tags = strings.Join(item.Tags, ";")
-		}
-		entry.Values = []gokeepasslib.ValueData{
-			{Key: "Title", Value: gokeepasslib.V{Content: title}},
-			{Key: "UserName", Value: gokeepasslib.V{Content: item.Username}},
-			{Key: "Password", Value: gokeepasslib.V{Content: string(pwBytes), Protected: w.NewBoolWrapper(true)}},
-			{Key: "URL", Value: gokeepasslib.V{Content: item.URL}},
-			{Key: "Notes", Value: gokeepasslib.V{Content: item.Notes}},
-		}
-		mem.ZeroBytes(pwBytes)
-
-		if strings.TrimSpace(item.OTP) != "" {
-			otpBytes := []byte(item.OTP)
-			entry.Values = append(entry.Values, gokeepasslib.ValueData{
-				Key:   "otp",
-				Value: gokeepasslib.V{Content: string(otpBytes), Protected: w.NewBoolWrapper(true)},
-			})
-			mem.ZeroBytes(otpBytes)
-		}
-		if strings.TrimSpace(item.AutoTypeSequence) != "" {
-			entry.AutoType.Enabled = w.NewBoolWrapper(true)
-			entry.AutoType.DefaultSequence = item.AutoTypeSequence
-		}
-		root.Entries = append(root.Entries, entry)
-	}
-
 	db.Content.Root = &gokeepasslib.RootData{Groups: []gokeepasslib.Group{root}}
 	if err := db.LockProtectedEntries(); err != nil {
 		return 0, fmt.Errorf("lock protected entries: %w", err)
@@ -173,6 +162,81 @@ func createVault(outputPath string, spec vaultSpec) (int, error) {
 		_ = os.Remove(tmpPath)
 		return 0, fmt.Errorf("commit vault file: %w", err)
 	}
+
+	store := kdbx.NewVaultStore()
+	if err := store.Open(outputPath, string(masterBytes), ""); err != nil {
+		return 0, fmt.Errorf("reopen synthetic vault: %w", err)
+	}
+	defer store.Lock()
+
+	for i, item := range spec.Entries {
+		title := strings.TrimSpace(item.Title)
+		if title == "" {
+			return 0, fmt.Errorf("entry[%d]: title is required", i)
+		}
+		var sum kdbx.EntrySummary
+		if item.SSHKey != nil {
+			keyType := strings.TrimSpace(item.SSHKey.KeyType)
+			if keyType == "" {
+				keyType = "ed25519"
+			}
+			comment := strings.TrimSpace(item.SSHKey.Comment)
+			if comment == "" {
+				comment = title
+			}
+			pair, err := sshagent.GenerateKeyPair(keyType, comment, item.SSHKey.Passphrase)
+			if err != nil {
+				return 0, fmt.Errorf("entry[%d] generate SSH key: %w", i, err)
+			}
+			sum, err = store.UpsertSSHKeyEntry(kdbx.UpsertSSHKeyInput{
+				Title:            title,
+				Username:         item.Username,
+				URL:              item.URL,
+				Notes:            item.Notes,
+				Tags:             item.Tags,
+				AttachmentName:   item.SSHKey.AttachmentName,
+				PrivateKeyPEM:    pair.PrivateKeyPEM,
+				Passphrase:       item.SSHKey.Passphrase,
+				Favorite:         item.Favorite,
+				AddAtOpen:        item.SSHKey.AddAtOpen,
+				RemoveAtClose:    item.SSHKey.RemoveAtClose,
+				ConfirmBeforeUse: item.SSHKey.ConfirmBeforeUse,
+			})
+			mem.ZeroBytes(pair.PrivateKeyPEM)
+			if err != nil {
+				return 0, fmt.Errorf("entry[%d] upsert SSH key: %w", i, err)
+			}
+		} else {
+			pwBytes := []byte(item.Password)
+			sum, err = store.UpsertPasswordEntry(kdbx.UpsertPasswordInput{
+				Title:            title,
+				Username:         item.Username,
+				Password:         string(pwBytes),
+				URL:              item.URL,
+				Notes:            item.Notes,
+				Tags:             item.Tags,
+				TOTPURI:          item.OTP,
+				AutoTypeSequence: item.AutoTypeSequence,
+				Favorite:         item.Favorite,
+			})
+			mem.ZeroBytes(pwBytes)
+			if err != nil {
+				return 0, fmt.Errorf("entry[%d] upsert password: %w", i, err)
+			}
+		}
+		if item.InRecycleBin {
+			if err := store.DeleteEntry(sum.UUID); err != nil {
+				return 0, fmt.Errorf("entry[%d] move to recycle bin: %w", i, err)
+			}
+		}
+	}
+
+	if err := store.SaveAtomic(""); err != nil {
+		return 0, fmt.Errorf("save synthetic vault: %w", err)
+	}
+	ext := filepath.Ext(outputPath)
+	stem := strings.TrimSuffix(filepath.Base(outputPath), ext)
+	_ = os.Remove(filepath.Join(filepath.Dir(outputPath), stem+".old"+ext))
 	return len(spec.Entries), nil
 }
 
@@ -334,6 +398,156 @@ func startSSHServer(ctx context.Context, cfg sshServerConfig, eventOut io.Writer
 		listener: ln,
 		done:     done,
 	}, nil
+}
+
+func runGenerateEphemeralKey(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("generate-ephemeral-key", flag.ContinueOnError)
+	output := fs.String("output", "", "destination path for ephemeral Ed25519 private key (0600)")
+	comment := fs.String("comment", "e2e-ephemeral@example.com", "key comment")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*output) == "" {
+		return errors.New("--output is required")
+	}
+
+	pair, err := sshagent.GenerateKeyPair("ed25519", *comment, "")
+	if err != nil {
+		return err
+	}
+	defer mem.ZeroBytes(pair.PrivateKeyPEM)
+
+	if err := writeAtomic(*output, pair.PrivateKeyPEM, 0o600); err != nil {
+		return fmt.Errorf("write ephemeral key %s: %w", *output, err)
+	}
+	_, err = fmt.Fprintf(stdout, "EPHEMERAL_KEY_READY %s\n", pair.Fingerprint)
+	return err
+}
+
+type sshSignResult struct {
+	OK          bool   `json:"ok"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Format      string `json:"format,omitempty"`
+	Comment     string `json:"comment,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+func writeSignResult(path string, res sshSignResult, stdout io.Writer) {
+	raw, _ := json.Marshal(res)
+	if strings.TrimSpace(path) != "" {
+		_ = writeAtomic(path, append(raw, '\n'), 0o600)
+	}
+	_, _ = fmt.Fprintln(stdout, string(raw))
+}
+
+func normalizeKeyName(s string) string {
+	low := strings.ToLower(strings.TrimSpace(s))
+	low = strings.TrimPrefix(low, "id_")
+	return strings.ReplaceAll(low, "-", "_")
+}
+
+func matchAgentKey(keys []*agent.Key, target string) *agent.Key {
+	if len(keys) == 0 {
+		return nil
+	}
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return keys[0]
+	}
+	normTarget := normalizeKeyName(clean)
+	for _, k := range keys {
+		if normalizeKeyName(k.Comment) == normTarget {
+			return k
+		}
+	}
+	for _, k := range keys {
+		if strings.Contains(normalizeKeyName(k.Comment), normTarget) {
+			return k
+		}
+	}
+	return nil
+}
+
+func runSSHAgentSign(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ssh-agent-sign", flag.ContinueOnError)
+	sockPath := fs.String("socket", "", "SSH agent Unix socket path")
+	keyTitle := fs.String("key-title", "", "target key title or comment substring")
+	timeout := fs.Duration("timeout", 20*time.Second, "signing timeout")
+	resultFile := fs.String("result-file", "", "optional path to write JSON sign result atomically")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*sockPath) == "" {
+		err := errors.New("--socket is required")
+		writeSignResult(*resultFile, sshSignResult{OK: false, Error: err.Error()}, stdout)
+		return err
+	}
+
+	conn, err := net.DialTimeout("unix", *sockPath, 5*time.Second)
+	if err != nil {
+		writeSignResult(*resultFile, sshSignResult{OK: false, Error: err.Error()}, stdout)
+		return fmt.Errorf("dial ssh-agent socket %s: %w", *sockPath, err)
+	}
+	defer conn.Close()
+	if *timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(*timeout))
+	}
+
+	client := agent.NewClient(conn)
+	keys, err := client.List()
+	if err != nil {
+		writeSignResult(*resultFile, sshSignResult{OK: false, Error: err.Error()}, stdout)
+		return fmt.Errorf("agent list failed: %w", err)
+	}
+	selected := matchAgentKey(keys, *keyTitle)
+	if selected == nil {
+		err := fmt.Errorf("key matching %q not found in agent (%d keys)", *keyTitle, len(keys))
+		writeSignResult(*resultFile, sshSignResult{OK: false, Error: err.Error()}, stdout)
+		return err
+	}
+
+	pubKey, err := ssh.ParsePublicKey(selected.Blob)
+	if err != nil {
+		writeSignResult(*resultFile, sshSignResult{OK: false, Error: err.Error()}, stdout)
+		return fmt.Errorf("parse agent public key: %w", err)
+	}
+	fp := ssh.FingerprintSHA256(pubKey)
+
+	challenge := make([]byte, 32)
+	if _, err := rand.Read(challenge); err != nil {
+		writeSignResult(*resultFile, sshSignResult{OK: false, Fingerprint: fp, Error: err.Error()}, stdout)
+		return fmt.Errorf("generate challenge: %w", err)
+	}
+
+	sig, err := client.Sign(selected, challenge)
+	if err != nil {
+		writeSignResult(*resultFile, sshSignResult{
+			OK:          false,
+			Fingerprint: fp,
+			Format:      pubKey.Type(),
+			Comment:     selected.Comment,
+			Error:       err.Error(),
+		}, stdout)
+		return fmt.Errorf("agent sign failed: %w", err)
+	}
+	if err := pubKey.Verify(challenge, sig); err != nil {
+		writeSignResult(*resultFile, sshSignResult{
+			OK:          false,
+			Fingerprint: fp,
+			Format:      pubKey.Type(),
+			Comment:     selected.Comment,
+			Error:       err.Error(),
+		}, stdout)
+		return fmt.Errorf("signature verification failed: %w", err)
+	}
+
+	writeSignResult(*resultFile, sshSignResult{
+		OK:          true,
+		Fingerprint: fp,
+		Format:      pubKey.Type(),
+		Comment:     selected.Comment,
+	}, stdout)
+	return nil
 }
 
 func handleSSHConn(raw net.Conn, cfg *ssh.ServerConfig, okBanner string) {

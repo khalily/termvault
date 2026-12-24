@@ -90,29 +90,49 @@ def main() -> int:
 
     try:
         assert child.stdin is not None and child.stdout is not None
-        open_req = {
-            "id": 1000000,
-            "method": "vault.open",
-            "params": {
-                "path": expected_vault_path,
-                "password": derive_secret(run_id, "master"),
-            },
-        }
-        _send_json(child.stdin, open_req)
-        raw_resp = child.stdout.readline()
-        if not raw_resp:
-            sys.stderr.write("[vaultcore_wrapper] vaultcore exited before unlocking fixture\n")
-            return 1
-        resp = json.loads(raw_resp.decode("utf-8"))
-        result = resp.get("result") or {}
-        if not result.get("unlocked"):
-            sys.stderr.write(
-                f"[vaultcore_wrapper] synthetic fixture unlock failed: {resp.get('error')}\n"
-            )
-            return 1
+        auto_unlock_raw = os.environ.get("TERMVAULT_E2E_AUTO_UNLOCK", "1").strip().lower()
+        auto_unlock = auto_unlock_raw not in ("0", "false", "no")
+        if auto_unlock:
+            open_req = {
+                "id": 1000000,
+                "method": "vault.open",
+                "params": {
+                    "path": expected_vault_path,
+                    "password": derive_secret(run_id, "master"),
+                },
+            }
+            _send_json(child.stdin, open_req)
+            raw_resp = child.stdout.readline()
+            if not raw_resp:
+                sys.stderr.write("[vaultcore_wrapper] vaultcore exited before unlocking fixture\n")
+                return 1
+            resp = json.loads(raw_resp.decode("utf-8"))
+            result = resp.get("result") or {}
+            if not result.get("unlocked"):
+                sys.stderr.write(
+                    f"[vaultcore_wrapper] synthetic fixture unlock failed: {resp.get('error')}\n"
+                )
+                return 1
 
-        event = {"method": "event.vault_changed", "params": result}
-        emit_to_client((json.dumps(event) + "\n").encode("utf-8"))
+            event = {"method": "event.vault_changed", "params": result}
+            emit_to_client((json.dumps(event) + "\n").encode("utf-8"))
+        else:
+            sys.stderr.write("[vaultcore_wrapper] auto-unlock disabled; forwarding locked session\n")
+            sys.stderr.flush()
+
+        def _reject_outside(req_id, method_name: str) -> None:
+            sys.stderr.write(
+                f"[vaultcore_wrapper] blocked {method_name} outside E2E sandbox\n"
+            )
+            if req_id is not None:
+                err_resp = {
+                    "id": req_id,
+                    "error": {
+                        "code": -32099,
+                        "message": f"blocked {method_name} outside E2E sandbox",
+                    },
+                }
+                emit_to_client((json.dumps(err_resp) + "\n").encode("utf-8"))
 
         def forward_stdin() -> None:
             try:
@@ -132,34 +152,22 @@ def main() -> int:
                     if method == "vault.open":
                         target = params.get("path", "")
                         if not _is_within_dir(target, allowed_vault_dir):
-                            sys.stderr.write(
-                                "[vaultcore_wrapper] blocked vault.open outside E2E sandbox\n"
-                            )
-                            if req_id is not None:
-                                err_resp = {
-                                    "id": req_id,
-                                    "error": {
-                                        "code": -32099,
-                                        "message": "blocked vault.open outside E2E sandbox",
-                                    },
-                                }
-                                emit_to_client((json.dumps(err_resp) + "\n").encode("utf-8"))
+                            _reject_outside(req_id, "vault.open")
+                            continue
+                    elif method == "vault.reload":
+                        target = params.get("path", "")
+                        if target and not _is_within_dir(target, allowed_vault_dir):
+                            _reject_outside(req_id, "vault.reload")
+                            continue
+                    elif method == "vault.backup":
+                        target = params.get("destination", "")
+                        if not _is_within_dir(target, allowed_vault_dir):
+                            _reject_outside(req_id, "vault.backup")
                             continue
                     elif method == "vault.merge_file":
                         target = params.get("conflictPath", "")
                         if not _is_within_dir(target, allowed_vault_dir):
-                            sys.stderr.write(
-                                "[vaultcore_wrapper] blocked vault.merge_file outside E2E sandbox\n"
-                            )
-                            if req_id is not None:
-                                err_resp = {
-                                    "id": req_id,
-                                    "error": {
-                                        "code": -32099,
-                                        "message": "blocked vault.merge_file outside E2E sandbox",
-                                    },
-                                }
-                                emit_to_client((json.dumps(err_resp) + "\n").encode("utf-8"))
+                            _reject_outside(req_id, "vault.merge_file")
                             continue
 
                     child.stdin.write(line)

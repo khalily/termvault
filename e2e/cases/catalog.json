@@ -1,9 +1,48 @@
 {
-  "version": 1,
-  "description": "TermVault isolated E2E test catalog (synthetic fixtures only, RFC 2606 domains).",
+  "version": 2,
+  "description": "TermVault isolated E2E test catalog (synthetic fixtures only, RFC 2606 domains, public RFC 6238 TOTP vector).",
+  "fixture_entries": [
+    {
+      "title": "bastion-totp",
+      "username": "alice",
+      "secret_label": "bastion-totp",
+      "url": "ssh://bastion.example.com",
+      "tags": ["bastion", "totp", "e2e"],
+      "notes": "Synthetic bastion entry with RFC 6238 TOTP vector",
+      "otp": "otpauth://totp/TermVault:bastion-totp?secret=JBSWY3DPEHPK3PXP&issuer=TermVault",
+      "auto_type_sequence": "{PASSWORD}{TOTP}{ENTER}",
+      "favorite": true
+    },
+    {
+      "title": "deploy-ed25519",
+      "username": "deploy",
+      "url": "ssh://deploy.example.com",
+      "tags": ["ssh", "deploy", "e2e"],
+      "notes": "Synthetic Ed25519 SSH key for isolated E2E testing",
+      "favorite": true,
+      "ssh_key": {
+        "keyType": "ed25519",
+        "comment": "deploy-ed25519",
+        "attachmentName": "id_deploy_ed25519",
+        "addAtOpen": true,
+        "removeAtClose": true,
+        "confirmBeforeUse": true
+      }
+    },
+    {
+      "title": "archived-host",
+      "username": "bob",
+      "secret_label": "archived-host",
+      "url": "ssh://archived.example.com",
+      "tags": ["archived", "e2e"],
+      "notes": "Synthetic recycled entry for restore testing",
+      "in_recycle_bin": true
+    }
+  ],
   "cases": [
     {
       "id": "kinit_tmux_autofill",
+      "suite": "terminal_hud",
       "title": "Ghostty + isolated tmux kinit prompt auto-popup and direct injection",
       "tier": "cua_required",
       "trigger": "tmux_kinit",
@@ -38,6 +77,7 @@
     },
     {
       "id": "ssh_tmux_autofill",
+      "suite": "terminal_hud",
       "title": "Ghostty + isolated tmux SSH password prompt auto-popup and direct injection",
       "tier": "cua_required",
       "trigger": "tmux_ssh",
@@ -70,7 +110,38 @@
       }
     },
     {
+      "id": "kinit_hud_hides_background_main_window",
+      "suite": "terminal_hud",
+      "title": "Background main window stays hidden when Ghostty kinit prompt auto-opens Quick Access HUD",
+      "tier": "cua_required",
+      "trigger": "window_open_then_tmux_kinit",
+      "entry": null,
+      "cua": {
+        "expect_popup": true,
+        "target_app_name": "TermVault E2E",
+        "expect_banner_contains": "检测到无回显密码框",
+        "expect_top_entry": "kinit",
+        "expect_only_hud_window": true,
+        "action": "press_return"
+      },
+      "verify": {
+        "marker_file": "kinit.ok",
+        "check_klist": true,
+        "ccache_file": "kinit.ccache",
+        "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
+        "assert_main_window_behind_bundle_id": "com.mitchellh.ghostty",
+        "log_must_contain": [
+          "Detected prompt",
+          "Injected entry=kinit via tmux pane="
+        ],
+        "log_must_not_contain": [
+          "Fallback concealed copy"
+        ]
+      }
+    },
+    {
       "id": "plain_echo_blocked",
+      "suite": "terminal_hud",
       "title": "Ghostty + isolated tmux plain echo shell does not trigger auto-popup",
       "tier": "cua_required",
       "trigger": "tmux_plain_shell",
@@ -95,6 +166,7 @@
     },
     {
       "id": "direct_ghostty_kinit",
+      "suite": "terminal_hud",
       "title": "Direct Ghostty (no tmux) kinit prompt auto-popup and AppleScript injection",
       "tier": "cua_optional",
       "trigger": "direct_kinit",
@@ -118,6 +190,315 @@
         "log_must_not_contain": [
           "Fallback concealed copy"
         ]
+      }
+    },
+    {
+      "id": "window_navigation_and_search",
+      "suite": "app_window",
+      "title": "Main window sidebar sections, status footer, and live search filtering",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "核对侧边栏 5 个分区（全部、收藏、终端密码、SSH 密钥、回收站）与底部状态栏（iCloud 已同步/就绪、SSH Agent · 1 把密钥、自动锁定倒计时）",
+          "依次切换 全部(4) → 收藏(2: bastion-totp, deploy-ed25519) → 终端密码(3) → SSH 密钥(1: deploy-ed25519) → 回收站(1: archived-host) → 全部",
+          "在顶部搜索框输入 bastion，确认仅保留 bastion-totp；清空搜索框确认恢复 4 条活跃条目"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_min_ssh_agent_keys": 1,
+        "expect_entries_present": [
+          {"title": "bastion-totp", "favorite": true, "has_totp": true, "in_recycle_bin": false},
+          {"title": "deploy-ed25519", "kind": "ssh_key", "favorite": true, "in_recycle_bin": false},
+          {"title": "archived-host", "in_recycle_bin": true}
+        ]
+      }
+    },
+    {
+      "id": "window_password_detail_and_copy",
+      "suite": "app_window",
+      "title": "Password entry detail view, reveal reset across entries, and concealed copy",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "选中 bastion-totp，核对登录凭据、动态验证码 (TOTP)、终端注入序列 ({PASSWORD}{TOTP}{ENTER}) 与备注卡片",
+          "点击 AX label 为「显示密码」的按钮，确认按钮切换为「隐藏密码」，随后切换到 kinit 再核对 kinit 密码默认重新处于掩码状态",
+          "切回 bastion-totp，点击「隐匿复制」（不要点击「复制 OTP」覆盖剪贴板）使密码进入剪贴板"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_clipboard": {
+          "concealed": true,
+          "secret_label": "bastion-totp",
+          "clear_after": true
+        }
+      }
+    },
+    {
+      "id": "window_password_create_and_edit",
+      "suite": "app_window",
+      "title": "Create terminal password with generator and TOTP, then edit to record KDBX history",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "点击工具栏「新建」→「新建终端密码 / TOTP」，确认标题为空时「保存」按钮禁用",
+          "填写标题 e2e-jumpbox、用户名 bob，点击「随机生成」并确认强度条显示「极强」",
+          "填写 TOTP 为 JBSWY3DPEHPK3PXP，注入序列预设选择「密码 + 6位 OTP + 回车」（确认无重复「自定义」选项）",
+          "填写主机 URL ssh://jump.example.com、标签 jump;e2e，勾选「收藏」，在备注输入 initial-note 后点击「保存」",
+          "在详情页点击「编辑」，将用户名改为 deploy、备注改为 edited-note 后点击「保存」，确认详情页显示「KDBX 历史版本数：1」"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_entries_present": [
+          {
+            "title": "e2e-jumpbox",
+            "kind": "terminal_password",
+            "username": "deploy",
+            "favorite": true,
+            "has_totp": true,
+            "auto_type_sequence": "{PASSWORD}{TOTP}{ENTER}",
+            "min_history_count": 1,
+            "notes_contains": "edited-note",
+            "in_recycle_bin": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "window_delete_and_restore",
+      "suite": "app_window",
+      "title": "Soft-delete entry to recycle bin and restore archived entry",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "选中 e2e-jumpbox，点击 AX label 为「删除条目」的垃圾桶按钮，确认右侧恢复为空占位视图",
+          "切换到侧边栏「回收站」，确认可见 e2e-jumpbox 与 archived-host",
+          "选中 archived-host，点击「恢复」按钮，切回「全部」确认可见 archived-host"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_entries_present": [
+          {"title": "e2e-jumpbox", "in_recycle_bin": true},
+          {"title": "archived-host", "in_recycle_bin": false}
+        ]
+      }
+    },
+    {
+      "id": "window_ssh_key_generate_and_detail",
+      "suite": "app_window",
+      "title": "Generate Ed25519 SSH key pair in UI, inspect fingerprint, and copy public key",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "点击工具栏「新建」→「导入 / 生成 SSH 密钥」，切换到「一键生成新密钥对」分段",
+          "填写标题 e2e-gen-ed25519、用户名 deploy、主机 URL ssh://gen.example.com，保持算法 Ed25519，点击「生成并保存」",
+          "核对详情页展示 SHA256 指纹、ssh-ed25519 公钥与 KeeAgent 策略芯片，点击「复制公钥」"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_min_ssh_agent_keys": 2,
+        "expect_ssh_agent_key_titles": ["deploy-ed25519", "e2e-gen-ed25519"],
+        "expect_entries_present": [
+          {"title": "e2e-gen-ed25519", "kind": "ssh_key", "in_recycle_bin": false}
+        ],
+        "expect_clipboard": {
+          "concealed": false,
+          "prefix": "ssh-ed25519 "
+        }
+      }
+    },
+    {
+      "id": "window_ssh_key_import_and_edit",
+      "suite": "app_window",
+      "title": "Import ephemeral Ed25519 private key from clipboard and edit flags",
+      "tier": "cua_window",
+      "trigger": "window_stage_ephemeral_ssh_key",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "点击工具栏「新建」→「导入 / 生成 SSH 密钥」，保持「导入已有私钥」分段",
+          "填写标题 e2e-import-key、用户名 deploy、主机 URL ssh://import.example.com",
+          "聚焦 AX label 为「私钥 PEM 内容」的文本区，使用 Cmd+V 粘贴暂存在剪贴板的临时私钥（不要打印私钥）",
+          "勾选「每次签名都弹出 Touch ID 确认」，点击「保存」",
+          "在详情页点击「编辑」，勾选「收藏」后点击「保存」"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_min_ssh_agent_keys": 3,
+        "expect_ssh_agent_key_titles": ["e2e-import-key"],
+        "expect_entries_present": [
+          {
+            "title": "e2e-import-key",
+            "kind": "ssh_key",
+            "ssh_confirm": true,
+            "favorite": true,
+            "min_history_count": 1,
+            "in_recycle_bin": false
+          }
+        ],
+        "expect_fingerprint_match_ssh_key_title": "e2e-import-key"
+      }
+    },
+    {
+      "id": "window_quick_access_from_toolbar",
+      "suite": "app_window",
+      "title": "Open Quick Access HUD from main toolbar, search and concealed-copy, then Esc close",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "点击主窗口工具栏「快速面板」呼出 Quick Access HUD",
+          "确认顶部横幅显示「未捕获到 Ghostty 前台窗口」，底部展示快捷键提示",
+          "在 HUD 搜索框输入 bastion 并按 Return，触发隐匿复制并自动关闭 HUD",
+          "再次点击「快速面板」呼出 HUD，按 Esc（或点击「关闭快速面板」）确认 HUD 关闭"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_clipboard": {
+          "concealed": true,
+          "secret_label": "bastion-totp",
+          "clear_after": true
+        }
+      }
+    },
+    {
+      "id": "window_settings_and_backup",
+      "suite": "app_window",
+      "title": "Verify settings isolation paths, update preferences, and create snapshot backup",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "点击工具栏「设置」，核对 4 个分区（安全与 Touch ID、Quick Access 快捷键、SSH Agent、iCloud 同步与快照备份）及隔离沙盒路径（不得包含真实 Mobile Documents）",
+          "将自动锁定超时修改为「30 分钟」",
+          "将快捷键预设更换为「⌥⌘K」",
+          "取消勾选「检测到 Ghostty 密码输入（kinit / sudo / 跳板机）时自动弹出」",
+          "将 SSH Agent 签名授权策略修改为「每次签名都弹出 Touch ID 确认」",
+          "点击「立即备份到 iCloud Vault/Backups」，确认备份列表出现新 terminal-*.kdbx，随后点击「完成」关闭设置"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_ssh_policy": "always",
+        "expect_backup_created": true,
+        "expect_defaults": {
+          "tv.autoLockMinutes": 30,
+          "tv.sshPolicy": "always",
+          "tv.autoPopOnPasswordPrompt": false
+        }
+      }
+    },
+    {
+      "id": "window_ssh_auth_deny",
+      "suite": "app_window",
+      "title": "SSH Agent signing authorization sheet denies signature when rejected",
+      "tier": "cua_window",
+      "trigger": "window_ssh_sign_deny",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "等待「SSH 签名授权请求」弹窗出现，核对密钥名为 deploy-ed25519 且展示 SHA256 指纹",
+          "点击「拒绝」按钮（不要点击 Touch ID）"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_ssh_sign_result": {
+          "file": "results/ssh_sign_window_ssh_auth_deny.json",
+          "ok": false
+        }
+      }
+    },
+    {
+      "id": "window_ssh_auth_approve",
+      "suite": "app_window",
+      "title": "SSH Agent signing authorization sheet approves valid Ed25519 signature",
+      "tier": "cua_window",
+      "trigger": "window_ssh_sign_approve",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "等待「SSH 签名授权请求」弹窗出现，核对密钥名为 deploy-ed25519 且展示 SHA256 指纹",
+          "点击「允许」按钮（不要点击 Touch ID）"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_ssh_sign_result": {
+          "file": "results/ssh_sign_window_ssh_auth_approve.json",
+          "ok": true
+        }
+      }
+    },
+    {
+      "id": "window_conflict_merge",
+      "suite": "app_window",
+      "title": "Detect sibling conflict KDBX copy and losslessly merge entries",
+      "tier": "cua_window",
+      "trigger": "window_create_conflict",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "确认重启后的主窗口侧边栏显示「检测到 1 个冲突副本」且中栏出现橙色横幅「发现 iCloud 冲突版本」",
+          "点击横幅上的「无损合并」按钮，确认横幅消失且列表出现 conflict-sync-host"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_conflict_resolved": true,
+        "expect_entries_present": [
+          {"title": "conflict-sync-host", "in_recycle_bin": false}
+        ]
+      }
+    },
+    {
+      "id": "window_lock_and_unlock",
+      "suite": "app_window",
+      "title": "Lock vault to UnlockView, reject wrong password, then unlock with staged master password",
+      "tier": "cua_window",
+      "trigger": "window_noop",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "点击工具栏「锁定」，确认进入锁库界面且显示「fixture.kdbx · 终端密码与 SSH 私钥」",
+          "先取消勾选「启用 Touch ID 快速解锁（重启后依然有效）」，在主密码框输入错误密码并点击「解锁密码库」，确认出现红色错误提示且仍处于锁定状态",
+          "运行 python3 e2e/harness.py stage-clipboard --run-dir \"$RUN_DIR\" --kind master（严禁打印主密码）",
+          "清空主密码输入框，Cmd+V 粘贴主密码，确认 Touch ID 复选框仍未勾选，点击「解锁密码库」确认回到三栏主窗口"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_min_ssh_agent_keys": 3
       }
     }
   ]

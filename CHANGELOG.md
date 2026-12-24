@@ -11,7 +11,9 @@
 - 新增 GitHub Actions CI（`PR Title` 校验 + `macos-15` 检查与构建）和基于 `v*.*.*` Tag 的自动发版工作流。
 - 精简重构 `AGENTS.md`，并新增 `CLAUDE.md` 与 `.github/copilot-instructions.md` 统一跨 Agent 开发规范入口。
 - 新增 `TERMVAULT_DATA_DIR`、`TERMVAULT_DISABLE_HOTKEY` 支持，并让显式设置的 `TERMVAULT_VAULT_PATH` 优先于持久化 `tv.vaultPath`，实现测试进程与正式环境的完整目录与热键隔离。
-- 新增 6 层隔离式 E2E 测试体系：Go 合成夹具 CLI（`core/cmd/tv-e2e-fixture`）、无头与桌面编排器（`e2e/harness.py`、`e2e/vaultcore_wrapper.py`、`e2e/cases/catalog.json`）、Codex Computer Use 执行协议（`e2e/CODEX_TEST_PROMPT.md`）及测试指南（`docs/e2e-testing.md`），并在 `Makefile` 新增 `build-e2e-fixture`、`test-e2e-headless`、`e2e-prepare`、`e2e-cleanup` 目标。
+- 新增 6 层隔离式 E2E 测试体系：Go 合成夹具 CLI（`core/cmd/tv-e2e-fixture`，支持 TOTP、SSH 密钥、回收站、临时密钥生成与 SSH Agent 验签）、无头与桌面编排器（`e2e/harness.py`、`e2e/vaultcore_wrapper.py`、`e2e/cases/catalog.json`）、Codex Computer Use 执行协议（`e2e/CODEX_TEST_PROMPT.md`）及测试指南（`docs/e2e-testing.md`），并在 `Makefile` 新增 `build-e2e-fixture`、`test-e2e-headless`、`e2e-prepare`、`e2e-cleanup` 目标。
+- 新增 12 条主应用窗口声明式 E2E 用例（`suite: "app_window"`，`tier: "cua_window"`），覆盖侧栏导航与搜索、密码详情/显隐重置/隐匿复制、新建与编辑（含历史版本）、删除与恢复、SSH 密钥生成与导入编辑、工具栏 Quick Access HUD、设置与快照备份、SSH Agent 授权拒绝/允许、冲突副本无损合并及锁库解锁；`harness.py` 新增 `launch-app --mode window --locked --preserve-defaults`、`check-screen`、`inspect-windows`、`stage-clipboard`，并新增 `kinit_hud_hides_background_main_window` 回归用例。
+- 加固 `e2e/vaultcore_wrapper.py` 沙盒白名单至 `vault.reload` 与 `vault.backup`，并在 `harness.py cleanup` 中防御性清理隔离 Keychain 项与残留秘钥剪贴板。
 
 ### 修复
 
@@ -20,6 +22,10 @@
 - 修复 LaunchAgent 精简环境（无 UTF-8 locale）下 `tmux list-clients` 将制表符替换为下划线导致 tmux 内密码提示不弹窗。
 - 修复锁库状态下触发 Touch ID 解锁时 Quick Access 因系统弹窗失焦被提前关闭且解锁后未重新弹出的问题。
 - 修复注入完成及 Esc 关闭 Quick Access 后未通过协作激活交还焦点，导致直连 Ghostty 窗口残留安全输入锁标记且需点击才能继续输入的问题。
+- 修复 `PasswordEditorSheet` 注入序列预设 `Picker` 存在重复 `tag` 的问题，并在切换条目时通过 `.id(sec.uuid)` 重置密码明文显隐状态。
+- 修复主窗口详情页查看 TOTP 条目时倒计时与动态码未随时间自动刷新的问题，并补充异步详情加载的条目切换与锁库防乱序保护。
+- 修复终端密码框或 SSH 签名授权从后台唤醒悬浮面板时 `NSApp.activate` 将已打开的主窗口一并拉到 Ghostty 上方的问题（新增 `BackgroundWindowParker` 暂存与失焦静默归位，主动点击菜单栏或 Dock 时恢复前置）。
+- 为删除条目、密码显隐、备注、私钥 PEM 文本区及 Quick Access 关闭按钮补充显式 Accessibility 标签与提示，并确保非 `--background` 启动时主窗口主动激活前置。
 
 ### 变更
 
