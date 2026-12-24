@@ -71,8 +71,35 @@ public enum TTYInspector {
         return try? NSRegularExpression(pattern: pattern)
     }()
 
-    public static func findTmuxExecutable() -> String? {
-        tmuxCandidatePaths().first { FileManager.default.isExecutableFile(atPath: $0) }
+    public static func findTmuxExecutable(
+        pathEnv: String? = ProcessInfo.processInfo.environment["PATH"]
+    ) -> String? {
+        tmuxCandidatePaths(pathEnv: pathEnv).first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    public static func tmuxEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = base
+        let localeKeys = ["LC_ALL", "LC_CTYPE", "LANG"]
+        let hasUTF8 = localeKeys.contains { key in
+            guard let val = env[key]?.lowercased() else { return false }
+            return val.contains("utf-8") || val.contains("utf8")
+        }
+        if !hasUTF8 {
+            env["LC_CTYPE"] = "UTF-8"
+        }
+        return env
+    }
+
+    public static func runTmuxCommand(
+        _ arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        let env = tmuxEnvironment(base: environment)
+        guard let tmux = findTmuxExecutable(pathEnv: env["PATH"]) else { return "" }
+        let args = arguments.first == "-u" ? arguments : ["-u"] + arguments
+        return runCommand(tmux, args, environment: env)
     }
 
     public static func isSupportedTerminal(bundleID: String?, name: String?) -> Bool {
@@ -198,8 +225,8 @@ public enum TTYInspector {
     }
 
     public static func resolveTmuxActivePane(clientTTY: String) -> TmuxPaneInfo? {
-        guard !clientTTY.isEmpty, let tmux = findTmuxExecutable() else { return nil }
-        let out = runCommand(tmux, [
+        guard !clientTTY.isEmpty else { return nil }
+        let out = runTmuxCommand([
             "list-clients",
             "-F",
             "#{client_tty}\t#{pane_id}\t#{pane_tty}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}"
@@ -209,8 +236,8 @@ public enum TTYInspector {
 
     /// Reads only the last 3 non-empty lines of a tmux pane in memory to detect remote SSH password/OTP prompts.
     public static func captureTmuxLastLines(paneID: String) -> String? {
-        guard !paneID.isEmpty, let tmux = findTmuxExecutable() else { return nil }
-        let out = runCommand(tmux, ["capture-pane", "-p", "-t", paneID, "-S", "-4"])
+        guard !paneID.isEmpty else { return nil }
+        let out = runTmuxCommand(["capture-pane", "-p", "-t", paneID, "-S", "-4"])
         let nonEmpty = out.split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -250,10 +277,17 @@ public enum TTYInspector {
         String(decoding: data, as: UTF8.self)
     }
 
-    private static func runCommand(_ executable: String, _ arguments: [String]) -> String {
+    private static func runCommand(
+        _ executable: String,
+        _ arguments: [String],
+        environment: [String: String]? = nil
+    ) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        if let environment {
+            proc.environment = environment
+        }
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice

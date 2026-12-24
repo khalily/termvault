@@ -24,13 +24,19 @@ public enum TmuxInjectorError: LocalizedError {
 /// without `-p` (so no Bracketed Paste `^[[200~` sequences are sent).
 public enum TmuxInjector {
     @discardableResult
-    public static func runTmux(_ arguments: [String], stdinData: Data? = nil) throws -> TmuxCommandResult {
-        guard let tmux = TTYInspector.findTmuxExecutable() else {
+    public static func runTmux(
+        _ arguments: [String],
+        stdinData: Data? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> TmuxCommandResult {
+        let env = TTYInspector.tmuxEnvironment(base: environment)
+        guard let tmux = TTYInspector.findTmuxExecutable(pathEnv: env["PATH"]) else {
             throw TmuxInjectorError.tmuxMissing
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: tmux)
-        proc.arguments = arguments
+        proc.arguments = arguments.first == "-u" ? arguments : ["-u"] + arguments
+        proc.environment = env
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -55,8 +61,8 @@ public enum TmuxInjector {
 
         return TmuxCommandResult(
             status: proc.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            stdout: TTYInspector.decodeCommandOutput(outData),
+            stderr: TTYInspector.decodeCommandOutput(errData).trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 
