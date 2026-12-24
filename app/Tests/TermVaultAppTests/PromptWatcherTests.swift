@@ -122,4 +122,36 @@ final class PromptWatcherTests: XCTestCase {
         XCTAssertEqual(written, secret + "\n")
         XCTAssertFalse(written.contains("\u{1b}[200~"))
     }
+
+    func testDecodeCommandOutputToleratesInvalidUTF8Bytes() {
+        let prefix = Data("""
+        14128     1 ??       S    /Applications/Ghostty.app/Contents/MacOS/ghostty /Applications/Ghostty.app/Contents/MacOS/ghostty
+        14267 14128 ttys004  S+   tmux tmux a
+        14900     1 ??       S    noisy-proc noisy-proc 
+        """.utf8)
+        let badBytes = Data([0xFF, 0xFE, 0x80])
+        let suffix = Data("""
+
+        14073 14966 ttys008  S+   kinit kinit
+        14074 14966 ttys009  S+   ssh ssh ecs
+        """.utf8)
+
+        var raw = Data()
+        raw.append(prefix)
+        raw.append(badBytes)
+        raw.append(suffix)
+
+        XCTAssertNil(String(data: raw, encoding: .utf8), "fixture must fail strict UTF-8 decoding")
+
+        let decoded = TTYInspector.decodeCommandOutput(raw)
+        let rows = TTYInspector.parseProcessTable(decoded)
+
+        let kinitFg = TTYInspector.foregroundProcess(onTTY: "/dev/ttys008", rows: rows)
+        XCTAssertEqual(kinitFg?.pid, 14073)
+        XCTAssertEqual(kinitFg?.args, "kinit")
+
+        let sshFg = TTYInspector.foregroundProcess(onTTY: "/dev/ttys009", rows: rows)
+        XCTAssertEqual(sshFg?.pid, 14074)
+        XCTAssertEqual(sshFg?.args, "ssh ecs")
+    }
 }

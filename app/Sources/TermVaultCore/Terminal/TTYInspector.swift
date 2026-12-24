@@ -246,6 +246,10 @@ public enum TTYInspector {
         return raw
     }
 
+    public static func decodeCommandOutput(_ data: Data) -> String {
+        String(decoding: data, as: UTF8.self)
+    }
+
     private static func runCommand(_ executable: String, _ arguments: [String]) -> String {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -256,7 +260,7 @@ public enum TTYInspector {
         guard (try? proc.run()) != nil else { return "" }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        return String(data: data, encoding: .utf8) ?? ""
+        return decodeCommandOutput(data)
     }
 
     /// Reads termios flags for a TTY path without blocking.
