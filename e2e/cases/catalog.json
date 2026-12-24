@@ -26,6 +26,7 @@
         "marker_file": "kinit.ok",
         "check_klist": true,
         "ccache_file": "kinit.ccache",
+        "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
         "log_must_contain": [
           "Detected prompt",
           "Injected entry=kinit via tmux pane="
@@ -58,6 +59,7 @@
       "verify": {
         "marker_file": "ssh.ok",
         "check_klist": false,
+        "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
         "log_must_contain": [
           "Detected prompt",
           "Injected entry=ecs via tmux pane="
@@ -108,6 +110,7 @@
         "marker_file": "direct_kinit.ok",
         "check_klist": true,
         "ccache_file": "direct_kinit.ccache",
+        "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
         "log_must_contain": [
           "Detected prompt",
           "Injected entry=kinit via Ghostty AppleScript"

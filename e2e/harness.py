@@ -704,11 +704,24 @@ def cmd_launch_app(args: argparse.Namespace) -> int:
 
     err_log = run_dir / "termvault.err.log"
     err_fh = open(err_log, "ab")
+    # Mirror macOS LaunchAgent minimal environment (no LANG/LC_*, restricted PATH)
     env = os.environ.copy()
-    env.pop("TMUX", None)
-    env.pop("TMUX_PANE", None)
+    for key in (
+        "TMUX",
+        "TMUX_PANE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "LC_COLLATE",
+        "LC_TIME",
+        "LC_NUMERIC",
+        "LC_MONETARY",
+    ):
+        env.pop(key, None)
     env.update(
         {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "TERMVAULT_DATA_DIR": manifest["data_dir"],
             "TERMVAULT_VAULT_PATH": manifest["vault_path"],
             "TERMVAULT_CORE_BIN": manifest["wrapper_bin"],
@@ -1066,6 +1079,23 @@ def _has_visible_app_window(pid: int) -> bool:
     return "VISIBLE" in res.stdout.strip().splitlines()
 
 
+def _frontmost_bundle_id() -> str:
+    res = subprocess.run(
+        [
+            "/usr/bin/swift",
+            "-e",
+            "import AppKit; print(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? \"\")",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"frontmost bundle check failed: {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     manifest = load_manifest(run_dir)
@@ -1121,6 +1151,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if not klist_ok:
             failures.append("klist did not confirm synthetic ticket for alice@EXAMPLE.COM")
 
+    frontmost_bundle_ok: Optional[bool] = None
+    observed_frontmost_bundle_id: Optional[str] = None
+    expected_frontmost = verify_cfg.get("assert_frontmost_bundle_id")
+    if expected_frontmost:
+        deadline = time.monotonic() + 2.0
+        while True:
+            observed_frontmost_bundle_id = _frontmost_bundle_id()
+            if observed_frontmost_bundle_id == expected_frontmost:
+                frontmost_bundle_ok = True
+                break
+            if time.monotonic() >= deadline:
+                frontmost_bundle_ok = False
+                failures.append(
+                    f"expected frontmost bundle {expected_frontmost}, got {observed_frontmost_bundle_id!r}"
+                )
+                break
+            time.sleep(0.2)
+
     err_log = run_dir / "termvault.err.log"
     log_slice = ""
     if err_log.is_file():
@@ -1159,6 +1207,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "marker_ok": marker_ok,
         "klist_ok": klist_ok,
         "no_hud_window_ok": no_hud_window_ok,
+        "frontmost_bundle_ok": frontmost_bundle_ok,
+        "observed_frontmost_bundle_id": observed_frontmost_bundle_id,
         "matched_log_lines": matched_lines,
         "failures": failures,
     }

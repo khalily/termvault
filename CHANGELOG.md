@@ -17,6 +17,9 @@
 
 - 修复 `ps` 输出含无效 UTF-8 时终端密码提示不弹窗。
 - 修复 `--background` 后台启动时隐藏主窗口在应用激活阶段抢占 Quick Access 焦点的问题，并在 Quick Access 搜索框补充回车提交兜底。
+- 修复 LaunchAgent 精简环境（无 UTF-8 locale）下 `tmux list-clients` 将制表符替换为下划线导致 tmux 内密码提示不弹窗。
+- 修复锁库状态下触发 Touch ID 解锁时 Quick Access 因系统弹窗失焦被提前关闭且解锁后未重新弹出的问题。
+- 修复注入完成及 Esc 关闭 Quick Access 后未通过协作激活交还焦点，导致直连 Ghostty 窗口残留安全输入锁标记且需点击才能继续输入的问题。
 
 ### 变更
 
