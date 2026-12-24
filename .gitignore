@@ -6,6 +6,10 @@ app/.build/
 *.app/
 *.dSYM/
 
+# 运行时产物
+__pycache__/
+*.py[cod]
+
 # 本地测试与敏感数据库（严禁提交）
 *.kdbx
 *.keyx
@@ -27,3 +31,6 @@ public-keys-cache.json
 .swiftpm/
 *.swp
 *~
+
+# 本地交接文档
+*-handoff.md

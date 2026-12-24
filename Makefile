@@ -4,7 +4,7 @@ CORE_DIR := $(ROOT_DIR)/core
 APP_DIR := $(ROOT_DIR)/app
 BUILD_DIR := $(ROOT_DIR)/build
 
-.PHONY: all build build-core build-app test test-core test-app fmt lint check setup-hooks install clean
+.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-headless e2e-prepare e2e-cleanup fmt lint check setup-hooks install clean
 
 all: build
 
@@ -15,6 +15,10 @@ build-core:
 	cd "$(CORE_DIR)" && go build -o "$(CORE_DIR)/bin/vaultcore" ./cmd/vaultcore
 	cd "$(CORE_DIR)" && go build -o "$(CORE_DIR)/bin/tv" ./cmd/tv
 	cp "$(CORE_DIR)/bin/tv" "$(BUILD_DIR)/tv"
+
+build-e2e-fixture:
+	@mkdir -p "$(CORE_DIR)/bin"
+	cd "$(CORE_DIR)" && go build -o "$(CORE_DIR)/bin/tv-e2e-fixture" ./cmd/tv-e2e-fixture
 
 build-app: build-core
 	bash "$(ROOT_DIR)/scripts/package-app.sh"
@@ -33,6 +37,16 @@ test-core:
 
 test-app:
 	cd "$(APP_DIR)" && swift test
+
+test-e2e-headless:
+	python3 "$(ROOT_DIR)/e2e/harness.py" headless
+
+e2e-prepare:
+	python3 "$(ROOT_DIR)/e2e/harness.py" prepare
+
+e2e-cleanup:
+	@test -n "$(RUN_DIR)" || (echo "用法: make e2e-cleanup RUN_DIR=/path/to/termvault-e2e.XXXXXX" >&2; exit 2)
+	python3 "$(ROOT_DIR)/e2e/harness.py" cleanup --run-dir "$(RUN_DIR)"
 
 check: lint test
 

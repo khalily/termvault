@@ -10,6 +10,13 @@
 - 新增本地与 CI 共享的可执行质量与脱敏门禁 [`scripts/check-hygiene.sh`](scripts/check-hygiene.sh)，并在 `Makefile` 中增加 `fmt`、`lint`、`check`、`setup-hooks` 目标。
 - 新增 GitHub Actions CI（`PR Title` 校验 + `macos-15` 检查与构建）和基于 `v*.*.*` Tag 的自动发版工作流。
 - 精简重构 `AGENTS.md`，并新增 `CLAUDE.md` 与 `.github/copilot-instructions.md` 统一跨 Agent 开发规范入口。
+- 新增 `TERMVAULT_DATA_DIR`、`TERMVAULT_DISABLE_HOTKEY` 支持，并让显式设置的 `TERMVAULT_VAULT_PATH` 优先于持久化 `tv.vaultPath`，实现测试进程与正式环境的完整目录与热键隔离。
+- 新增 6 层隔离式 E2E 测试体系：Go 合成夹具 CLI（`core/cmd/tv-e2e-fixture`）、无头与桌面编排器（`e2e/harness.py`、`e2e/vaultcore_wrapper.py`、`e2e/cases/catalog.json`）、Codex Computer Use 执行协议（`e2e/CODEX_TEST_PROMPT.md`）及测试指南（`docs/e2e-testing.md`），并在 `Makefile` 新增 `build-e2e-fixture`、`test-e2e-headless`、`e2e-prepare`、`e2e-cleanup` 目标。
+
+### 修复
+
+- 修复 `ps` 输出含无效 UTF-8 时终端密码提示不弹窗。
+- 修复 `--background` 后台启动时隐藏主窗口在应用激活阶段抢占 Quick Access 焦点的问题，并在 Quick Access 搜索框补充回车提交兜底。
 
 ### 变更
 

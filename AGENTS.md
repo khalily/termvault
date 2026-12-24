@@ -2,11 +2,6 @@
 
 本文件是所有 AI Agent 与维护者在 TermVault 仓库内协作的唯一真相源（Single Source of Truth）。
 
-## 安全与数据隔离红线
-
-- 真实 iCloud 密码库 `~/Library/Mobile Documents/com~apple~CloudDocs/Vault/terminal.kdbx` 全程隔离：所有 KDBX 读写与兼容测试必须在临时目录使用合成 fixture，严禁读取、修改或外泄真实密码库。
-- 密码、私钥与 TOTP 仅通过管道、`stdin` 或内存传递，严禁经由子进程 `argv`（如 `osascript -e`、`tmux send-keys`）传递，亦严禁写入 `TVLog` / `os.Logger`。
-
 ## 开源合规与脱敏规范
 
 - **统一中立标识**：Bundle ID、`os.Logger` subsystem、`DispatchQueue` label、Keychain service 与 `LaunchAgent` label 统一使用 `io.termvault.app`，并集中通过 `TermVaultIdentifiers` 维护。
@@ -31,3 +26,4 @@
 - 涉及分支策略、Commit `scope`、编码细节或撰写 PR → 阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)
 - 涉及密码库安全边界、漏洞上报、Keychain 或权限模型 → 阅读 [`SECURITY.md`](SECURITY.md)
 - 涉及版本升级、更新变更日志、打 Tag 发版或配置 GitHub 分支保护 → 阅读 [`docs/RELEASE.md`](docs/RELEASE.md) 与 [`CHANGELOG.md`](CHANGELOG.md)
+- 涉及桌面端到端（E2E / Computer Use）测试或新增回归场景 → 阅读 [`docs/e2e-testing.md`](docs/e2e-testing.md) 与 [`e2e/CODEX_TEST_PROMPT.md`](e2e/CODEX_TEST_PROMPT.md)
