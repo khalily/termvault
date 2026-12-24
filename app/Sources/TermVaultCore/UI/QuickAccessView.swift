@@ -148,6 +148,8 @@ public struct QuickAccessView: View {
                     .foregroundStyle(.tertiary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭快速面板")
+            .help("关闭快速面板")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)

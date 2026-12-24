@@ -17,6 +17,16 @@ public struct PasswordEditorSheet: View {
     @State private var favorite = false
     @State private var errorMessage: String?
 
+    public static let autoTypePresets: [(label: String, sequence: String)] = [
+        ("仅密码 + 回车", "{PASSWORD}{ENTER}"),
+        ("密码 + 6位 OTP + 回车", "{PASSWORD}{TOTP}{ENTER}"),
+        ("密码回车 → 等1.5s → OTP回车", "{PASSWORD}{ENTER}{DELAY 1500}{TOTP}{ENTER}")
+    ]
+
+    public static func shouldShowCustomAutoTypeOption(for sequence: String) -> Bool {
+        !autoTypePresets.contains(where: { $0.sequence == sequence })
+    }
+
     public init(model: AppModel, existing: EntrySecret?) {
         self.model = model
         self.existing = existing
@@ -48,10 +58,12 @@ public struct PasswordEditorSheet: View {
 
                 TextField("TOTP (otpauth:// 或 Base32 Secret)", text: $totpURI)
                 Picker("注入序列预设", selection: $autoTypeSeq) {
-                    Text("仅密码 + 回车").tag("{PASSWORD}{ENTER}")
-                    Text("密码 + 6位 OTP + 回车").tag("{PASSWORD}{TOTP}{ENTER}")
-                    Text("密码回车 → 等1.5s → OTP回车").tag("{PASSWORD}{ENTER}{DELAY 1500}{TOTP}{ENTER}")
-                    Text("自定义").tag(autoTypeSeq)
+                    ForEach(Self.autoTypePresets, id: \.sequence) { preset in
+                        Text(preset.label).tag(preset.sequence)
+                    }
+                    if Self.shouldShowCustomAutoTypeOption(for: autoTypeSeq) {
+                        Text("自定义").tag(autoTypeSeq)
+                    }
                 }
                 TextField("自定义序列", text: $autoTypeSeq)
                     .font(.system(.body, design: .monospaced))
@@ -61,6 +73,7 @@ public struct PasswordEditorSheet: View {
                 TextEditor(text: $notes)
                     .frame(height: 60)
                     .border(Color.secondary.opacity(0.2))
+                    .accessibilityLabel("备注")
             }
             .formStyle(.grouped)
 
@@ -179,6 +192,7 @@ public struct SSHKeyEditorSheet: View {
                         .font(.system(size: 11, design: .monospaced))
                         .frame(height: 84)
                         .border(Color.secondary.opacity(0.2))
+                        .accessibilityLabel("私钥 PEM 内容")
                 }
 
                 Toggle("解锁数据库时自动加载到 SSH Agent", isOn: $addAtOpen)

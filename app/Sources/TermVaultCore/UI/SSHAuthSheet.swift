@@ -9,10 +9,21 @@ private final class SSHAuthPanel: NSPanel {
 @MainActor
 public final class SSHAuthPanelController {
     private let model: AppModel
+    private let parker = BackgroundWindowParker()
     private var panel: SSHAuthPanel?
+    private var resignActiveObserver: NSObjectProtocol?
 
     public init(model: AppModel) {
         self.model = model
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.parker.handleAppDidResignActive()
+            }
+        }
     }
 
     public func show() {
@@ -37,6 +48,11 @@ public final class SSHAuthPanelController {
         if let p = panel, let screen = NSScreen.main {
             let sf = screen.visibleFrame
             p.setFrameOrigin(NSPoint(x: sf.midX - p.frame.width / 2, y: sf.midY - p.frame.height / 2 + 80))
+            parker.parkIfNeeded(
+                appIsActive: NSApp.isActive,
+                candidates: NSApp.windows,
+                excluding: p
+            )
             p.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -44,6 +60,17 @@ public final class SSHAuthPanelController {
 
     public func hide() {
         panel?.orderOut(nil)
+        parker.releaseAfterPanelHidden(appIsActive: NSApp.isActive)
+    }
+
+    public func restoreParkedWindowsFront() {
+        parker.restoreFront()
+    }
+
+    deinit {
+        if let ob = resignActiveObserver {
+            NotificationCenter.default.removeObserver(ob)
+        }
     }
 }
 

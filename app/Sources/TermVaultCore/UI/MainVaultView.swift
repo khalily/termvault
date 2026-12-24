@@ -7,6 +7,10 @@ public struct MainVaultView: View {
     @State private var showSettingsSheet = false
     @State private var isEditing = false
 
+    public static func passwordRevealAccessibilityLabel(revealed: Bool) -> String {
+        revealed ? "隐藏密码" : "显示密码"
+    }
+
     public init(model: AppModel) {
         self.model = model
     }
@@ -46,6 +50,7 @@ public struct MainVaultView: View {
                         } label: {
                             Label("新建", systemImage: "plus")
                         }
+                        .accessibilityLabel("新建")
 
                         Button {
                             showSettingsSheet = true
@@ -250,6 +255,7 @@ public struct MainVaultView: View {
                 publicKey: model.selectedPublicKey,
                 onEdit: { isEditing = true }
             )
+            .id(sec.uuid)
         } else {
             ContentUnavailableView(
                 "选择一个条目",
@@ -331,6 +337,8 @@ private struct EntryDetailView: View {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("删除条目")
+                .help("移入回收站")
             }
         }
     }
@@ -358,6 +366,8 @@ private struct EntryDetailView: View {
                         Image(systemName: revealPassword ? "eye.slash" : "eye")
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel(MainVaultView.passwordRevealAccessibilityLabel(revealed: revealPassword))
+                    .help(MainVaultView.passwordRevealAccessibilityLabel(revealed: revealPassword))
                     Button("隐匿复制") {
                         ConcealedPasteboard.shared.copySecret(secret.password, clearAfterSeconds: 30)
                         model.showToast("已隐匿复制密码（30s 自动清空）")

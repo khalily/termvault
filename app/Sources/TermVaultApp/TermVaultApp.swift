@@ -22,6 +22,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             let showDock = UserDefaults.standard.object(forKey: "tv.showDockIcon") as? Bool ?? true
             NSApp.setActivationPolicy(showDock ? .regular : .accessory)
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
+                    window.makeKeyAndOrderFront(nil)
+                }
+            }
         }
     }
 
@@ -30,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             activeModel?.focusQuickAccessHUD()
             return false
         }
+        activeModel?.restoreMainWindowIfParked()
         return true
     }
 
@@ -62,6 +69,7 @@ struct TermVaultApp: App {
                 Task { await model.toggleQuickAccessHUD() }
             }
             Button("打开主窗口") {
+                model.restoreMainWindowIfParked()
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }

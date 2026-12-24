@@ -75,6 +75,7 @@ public final class AppModel: ObservableObject {
     @Published public var hudSessionID: UUID = UUID()
 
     private var activePromptKey: String?
+    private var previousExternalAppPID: pid_t = 0
     private var quickAccessResignGuard = QuickAccessResignGuard()
 
     // In-memory master password cache ONLY while unlocked for external iCloud reload.
@@ -83,6 +84,7 @@ public final class AppModel: ObservableObject {
     private var sshAuthController: SSHAuthPanelController?
     private var sshAuthContinuation: CheckedContinuation<AuthCallbackResponse, Never>?
     private var tickTimer: Timer?
+    private var isRefreshingSelectedTOTP = false
     private var toastClearTask: Task<Void, Never>?
 
     public var isUnlocked: Bool { status?.unlocked ?? false }
@@ -230,6 +232,38 @@ public final class AppModel: ObservableObject {
         promptWatcher.isEnabled = enabled
     }
 
+    public static func shouldRefreshSelectedTOTP(
+        isMainWindowVisible: Bool,
+        isUnlocked: Bool,
+        selectedSecret: EntrySecret?
+    ) -> Bool {
+        guard isMainWindowVisible, isUnlocked, let secret = selectedSecret else {
+            return false
+        }
+        return secret.hasTOTP || secret.totp != nil
+    }
+
+    public func refreshSelectedTOTP() async {
+        guard !isRefreshingSelectedTOTP,
+              Self.shouldRefreshSelectedTOTP(
+                  isMainWindowVisible: isMainWindowVisible,
+                  isUnlocked: isUnlocked,
+                  selectedSecret: selectedSecret
+              ),
+              let uuid = selectedSecret?.uuid else {
+            return
+        }
+        isRefreshingSelectedTOTP = true
+        defer { isRefreshingSelectedTOTP = false }
+        do {
+            let sec = try await core.getEntrySecret(uuid: uuid)
+            guard isUnlocked, selectedEntryID == uuid else { return }
+            self.selectedSecret = sec
+        } catch {
+            logger.error("refreshSelectedTOTP failed uuid=\(uuid, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func startTickTimer() {
         tickTimer?.invalidate()
         tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -238,6 +272,13 @@ public final class AppModel: ObservableObject {
                 guard self.isQuickAccessVisible || self.isMainWindowVisible else { return }
                 self.totpTick &+= 1
                 self.lockRemainingSeconds = self.isUnlocked ? self.autoLock.remainingSeconds : nil
+                if Self.shouldRefreshSelectedTOTP(
+                    isMainWindowVisible: self.isMainWindowVisible,
+                    isUnlocked: self.isUnlocked,
+                    selectedSecret: self.selectedSecret
+                ) {
+                    await self.refreshSelectedTOTP()
+                }
             }
         }
     }
@@ -446,9 +487,12 @@ public final class AppModel: ObservableObject {
         guard isUnlocked else { return }
         do {
             let sec = try await core.getEntrySecret(uuid: uuid)
+            guard isUnlocked, selectedEntryID == uuid else { return }
             self.selectedSecret = sec
             if sec.kind == "ssh_key" {
-                self.selectedPublicKey = try? await core.getPublicKey(uuid: uuid)
+                let pk = try? await core.getPublicKey(uuid: uuid)
+                guard isUnlocked, selectedEntryID == uuid else { return }
+                self.selectedPublicKey = pk
             } else {
                 self.selectedPublicKey = nil
             }
@@ -605,14 +649,23 @@ public final class AppModel: ObservableObject {
             return
         }
         // Capture frontmost terminal context via pure kernel TTY inspection BEFORE showing HUD.
-        if let frontApp = NSWorkspace.shared.frontmostApplication,
-           TTYInspector.isSupportedTerminal(bundleID: frontApp.bundleIdentifier, name: frontApp.localizedName) {
-            lastCapturedTerminal = TTYInspector.inspectFrontmostTerminalForHUD(
-                frontAppPID: frontApp.processIdentifier,
-                frontAppBundleID: frontApp.bundleIdentifier ?? "",
-                frontAppName: frontApp.localizedName ?? "Terminal"
-            )
+        if let frontApp = NSWorkspace.shared.frontmostApplication {
+            if frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                previousExternalAppPID = frontApp.processIdentifier
+            } else {
+                previousExternalAppPID = 0
+            }
+            if TTYInspector.isSupportedTerminal(bundleID: frontApp.bundleIdentifier, name: frontApp.localizedName) {
+                lastCapturedTerminal = TTYInspector.inspectFrontmostTerminalForHUD(
+                    frontAppPID: frontApp.processIdentifier,
+                    frontAppBundleID: frontApp.bundleIdentifier ?? "",
+                    frontAppName: frontApp.localizedName ?? "Terminal"
+                )
+            } else {
+                lastCapturedTerminal = nil
+            }
         } else {
+            previousExternalAppPID = 0
             lastCapturedTerminal = nil
         }
 
@@ -626,6 +679,7 @@ public final class AppModel: ObservableObject {
     public func presentQuickAccessForDetectedPrompt(_ terminal: GhosttyTerminalInfo, promptKey: String) async {
         guard !isQuickAccessVisible else { return }
         activePromptKey = promptKey
+        previousExternalAppPID = terminal.appPID
         lastCapturedTerminal = terminal
         quickAccessController?.show()
         if !isUnlocked && bioStore.isConfigured {
@@ -642,13 +696,20 @@ public final class AppModel: ObservableObject {
     }
 
     public func closeQuickAccessHUD(restorePreviousApp: Bool = false) {
-        let previousPID = lastCapturedTerminal?.appPID ?? 0
+        let termPID = lastCapturedTerminal?.appPID ?? 0
+        let previousPID = termPID > 0 ? termPID : previousExternalAppPID
+        previousExternalAppPID = 0
         promptWatcher.markHandled(promptKey: activePromptKey)
         activePromptKey = nil
         quickAccessController?.hide()
         if restorePreviousApp && previousPID > 0 {
             reactivateApp(pid: previousPID)
         }
+    }
+
+    public func restoreMainWindowIfParked() {
+        quickAccessController?.restoreParkedWindowsFront()
+        sshAuthController?.restoreParkedWindowsFront()
     }
 
     public func focusQuickAccessHUD() {
