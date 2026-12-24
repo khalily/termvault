@@ -30,6 +30,7 @@ public struct ToastMessage: Equatable, Identifiable {
 
 @MainActor
 public final class AppModel: ObservableObject {
+    public static weak var activeInstance: AppModel?
     private let logger = Logger(subsystem: TermVaultIdentifiers.logSubsystem, category: "AppModel")
 
     public let core: VaultCoreClient
@@ -87,9 +88,23 @@ public final class AppModel: ObservableObject {
     public var touchIDConfigured: Bool { bioStore.isConfigured }
     public var touchIDTier: BiometricTier { bioStore.activeTier }
 
+    nonisolated public static func isHotKeyDisabled(
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = env["TERMVAULT_DISABLE_HOTKEY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else {
+            return false
+        }
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
     public init() {
         let defaults = UserDefaults.standard
-        let savedVault = defaults.string(forKey: "tv.vaultPath") ?? ICloudVaultCoordinator.defaultVaultPath
+        let savedVault = ICloudVaultCoordinator.resolveInitialVaultPath(
+            savedVaultPath: defaults.string(forKey: "tv.vaultPath")
+        )
+        let resolvedDataDir = TermVaultIdentifiers.defaultDataDir
         self.vaultPath = savedVault
         self.keyFilePath = defaults.string(forKey: "tv.keyFilePath") ?? ""
         self.autoLockMinutes = defaults.object(forKey: "tv.autoLockMinutes") as? Int ?? 15
@@ -103,9 +118,9 @@ public final class AppModel: ObservableObject {
             self.quickAccessCombo = .defaultQuickAccess
         }
 
-        self.core = VaultCoreClient()
-        self.bioStore = BiometricKeyStore()
-        self.coordinator = ICloudVaultCoordinator(vaultPath: savedVault)
+        self.core = VaultCoreClient(dataDir: resolvedDataDir)
+        self.bioStore = BiometricKeyStore(dataDir: resolvedDataDir)
+        self.coordinator = ICloudVaultCoordinator(vaultPath: savedVault, dataDir: resolvedDataDir)
 
         self.autoLock = AutoLockManager(timeoutMinutes: self.autoLockMinutes) { [weak self] in
             Task { @MainActor in
@@ -120,6 +135,7 @@ public final class AppModel: ObservableObject {
         startEngine()
         startTickTimer()
         refreshBackups()
+        Self.activeInstance = self
     }
 
     private func wireCallbacks() {
@@ -226,6 +242,10 @@ public final class AppModel: ObservableObject {
     }
 
     public func registerQuickAccessHotKey() {
+        if Self.isHotKeyDisabled() {
+            TVLog.info("AppModel", "Global hotkey registration disabled via TERMVAULT_DISABLE_HOTKEY")
+            return
+        }
         hotKey.register(combo: quickAccessCombo) { [weak self] in
             guard let self else { return }
             Task { @MainActor in
@@ -597,6 +617,10 @@ public final class AppModel: ObservableObject {
         quickAccessController?.hide()
     }
 
+    public func focusQuickAccessHUD() {
+        quickAccessController?.focus()
+    }
+
     public func rankedEntriesForQuickAccess(query: String) -> [EntrySummary] {
         let active = entries.filter { !$0.inRecycleBin }
         let contextText = [
@@ -643,6 +667,7 @@ public final class AppModel: ObservableObject {
     }
 
     public func performQuickAccessPrimaryAction(entry: EntrySummary, otpOnly: Bool = false) async {
+        guard isQuickAccessVisible else { return }
         autoLock.recordActivity()
         if entry.isSSHKey {
             await copyPublicKey(entry)

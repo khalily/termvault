@@ -62,13 +62,7 @@ public final class VaultCoreClient: @unchecked Sendable {
     public let dataDir: String
 
     public init(dataDir: String? = nil) {
-        if let dir = dataDir {
-            self.dataDir = dir
-        } else {
-            let appSupport = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/TermVault").path
-            self.dataDir = appSupport
-        }
+        self.dataDir = dataDir ?? TermVaultIdentifiers.defaultDataDir
     }
 
     private func resolveBinaryPath() throws -> String {

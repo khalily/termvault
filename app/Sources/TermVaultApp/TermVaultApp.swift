@@ -2,17 +2,35 @@ import AppKit
 import SwiftUI
 import TermVaultCore
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+
+    private var activeModel: AppModel? {
+        model ?? AppModel.activeInstance
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let isBackground = CommandLine.arguments.contains("--background")
         if isBackground {
             NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.async {
+                for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
+                    window.close()
+                }
+            }
         } else {
             let showDock = UserDefaults.standard.object(forKey: "tv.showDockIcon") as? Bool ?? true
             NSApp.setActivationPolicy(showDock ? .regular : .accessory)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if activeModel?.isQuickAccessVisible == true {
+            activeModel?.focusQuickAccessHUD()
+            return false
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -20,7 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        model?.shutdown()
+        activeModel?.shutdown()
     }
 }
 

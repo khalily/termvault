@@ -53,4 +53,71 @@ final class ConfigAndIdentifiersTests: XCTestCase {
             "/tmp/test-home/.tmux/bin/tmux"
         ])
     }
+
+    func testResolveDataDirHonorsEnvOverrideAndFallback() {
+        let home = URL(fileURLWithPath: "/tmp/test-home", isDirectory: true)
+
+        let overridden = TermVaultIdentifiers.resolveDataDir(
+            env: ["TERMVAULT_DATA_DIR": "  /tmp/custom/termvault-data  "],
+            homeDir: home
+        )
+        XCTAssertEqual(overridden, "/tmp/custom/termvault-data")
+
+        let blankFallback = TermVaultIdentifiers.resolveDataDir(
+            env: ["TERMVAULT_DATA_DIR": "   "],
+            homeDir: home
+        )
+        XCTAssertEqual(blankFallback, "/tmp/test-home/Library/Application Support/TermVault")
+
+        let unsetFallback = TermVaultIdentifiers.resolveDataDir(
+            env: [:],
+            homeDir: home
+        )
+        XCTAssertEqual(unsetFallback, "/tmp/test-home/Library/Application Support/TermVault")
+    }
+
+    func testResolveInitialVaultPathPrioritizesEnvOverSavedDefaults() {
+        let home = URL(fileURLWithPath: "/tmp/test-home", isDirectory: true)
+
+        let envWins = ICloudVaultCoordinator.resolveInitialVaultPath(
+            env: ["TERMVAULT_VAULT_PATH": "  /tmp/e2e/fixture.kdbx  "],
+            savedVaultPath: "/tmp/saved/terminal.kdbx",
+            homeDir: home
+        )
+        XCTAssertEqual(envWins, "/tmp/e2e/fixture.kdbx")
+
+        let savedUsedWhenEnvUnset = ICloudVaultCoordinator.resolveInitialVaultPath(
+            env: [:],
+            savedVaultPath: "/tmp/saved/terminal.kdbx",
+            homeDir: home
+        )
+        XCTAssertEqual(savedUsedWhenEnvUnset, "/tmp/saved/terminal.kdbx")
+
+        let savedUsedWhenEnvBlank = ICloudVaultCoordinator.resolveInitialVaultPath(
+            env: ["TERMVAULT_VAULT_PATH": "   "],
+            savedVaultPath: "  /tmp/saved/terminal.kdbx  ",
+            homeDir: home
+        )
+        XCTAssertEqual(savedUsedWhenEnvBlank, "/tmp/saved/terminal.kdbx")
+
+        let fallback = ICloudVaultCoordinator.resolveInitialVaultPath(
+            env: [:],
+            savedVaultPath: "   ",
+            homeDir: home
+        )
+        XCTAssertEqual(
+            fallback,
+            "/tmp/test-home/Library/Mobile Documents/com~apple~CloudDocs/Vault/terminal.kdbx"
+        )
+    }
+
+    func testHotKeyDisabledEnvFlag() {
+        for truthy in ["1", "true", "TRUE", "yes", "  Yes  "] {
+            XCTAssertTrue(AppModel.isHotKeyDisabled(env: ["TERMVAULT_DISABLE_HOTKEY": truthy]), "expected true for \(truthy)")
+        }
+        for falsy in ["", "0", "false", "no", "random"] {
+            XCTAssertFalse(AppModel.isHotKeyDisabled(env: ["TERMVAULT_DISABLE_HOTKEY": falsy]), "expected false for \(falsy)")
+        }
+        XCTAssertFalse(AppModel.isHotKeyDisabled(env: [:]))
+    }
 }

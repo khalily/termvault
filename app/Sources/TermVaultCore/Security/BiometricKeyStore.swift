@@ -27,13 +27,7 @@ public final class BiometricKeyStore: @unchecked Sendable {
     private let sealedFileURL: URL
 
     public init(dataDir: String? = nil) {
-        let dir: URL
-        if let custom = dataDir {
-            dir = URL(fileURLWithPath: custom)
-        } else {
-            dir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/TermVault")
-        }
+        let dir = URL(fileURLWithPath: dataDir ?? TermVaultIdentifiers.defaultDataDir)
         self.sealedFileURL = dir.appendingPathComponent("sealed-master.json")
     }
 

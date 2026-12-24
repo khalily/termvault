@@ -152,6 +152,11 @@ public struct QuickAccessView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 17))
                 .focused($searchFocused)
+                .onSubmit {
+                    guard model.isQuickAccessVisible, model.isUnlocked, ranked.indices.contains(selectedIndex) else { return }
+                    let target = ranked[selectedIndex]
+                    Task { await model.performQuickAccessPrimaryAction(entry: target) }
+                }
             if !query.isEmpty {
                 Button {
                     query = ""

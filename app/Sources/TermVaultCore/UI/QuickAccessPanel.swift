@@ -69,6 +69,12 @@ public final class QuickAccessPanelController {
         panel?.orderOut(nil)
     }
 
+    public func focus() {
+        guard let p = panel, p.isVisible else { return }
+        p.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     deinit {
         if let ob = resignObserver {
             NotificationCenter.default.removeObserver(ob)
