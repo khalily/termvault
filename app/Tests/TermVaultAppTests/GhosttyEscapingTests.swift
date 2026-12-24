@@ -33,4 +33,11 @@ final class GhosttyEscapingTests: XCTestCase {
         let s = "a\"b\\c\nd"
         XCTAssertEqual(GhosttyBridge.escapeAppleScriptLiteral(s), "a\\\"b\\\\c\\nd")
     }
+
+    func testFocusTerminalScriptFocusesAndActivatesGhostty() {
+        let script = GhosttyBridge.focusTerminalScript(id: "term-1\"a")
+        XCTAssertTrue(script.contains(#"first terminal whose id is "term-1\"a""#))
+        XCTAssertTrue(script.contains("focus targetTerm"))
+        XCTAssertTrue(script.contains("activate"))
+    }
 }

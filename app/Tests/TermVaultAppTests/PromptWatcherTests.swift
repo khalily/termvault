@@ -154,4 +154,93 @@ final class PromptWatcherTests: XCTestCase {
         XCTAssertEqual(sshFg?.pid, 14074)
         XCTAssertEqual(sshFg?.args, "ssh ecs")
     }
+
+    func testTmuxEnvironmentAddsUTF8LocaleWhenMissing() {
+        let bare = ["HOME": "/Users/alice", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        let normalized = TTYInspector.tmuxEnvironment(base: bare)
+        XCTAssertEqual(normalized["LC_CTYPE"], "UTF-8")
+
+        let withLCAll = ["LC_ALL": "en_US.UTF-8", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        let preservedLCAll = TTYInspector.tmuxEnvironment(base: withLCAll)
+        XCTAssertEqual(preservedLCAll["LC_ALL"], "en_US.UTF-8")
+        XCTAssertNil(preservedLCAll["LC_CTYPE"])
+
+        let withLang = ["LANG": "zh_CN.UTF-8", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        let preservedLang = TTYInspector.tmuxEnvironment(base: withLang)
+        XCTAssertEqual(preservedLang["LANG"], "zh_CN.UTF-8")
+        XCTAssertNil(preservedLang["LC_CTYPE"])
+    }
+
+    func testTmuxQueryPreservesTabDelimitersUnderBareLaunchAgentEnvironment() throws {
+        guard let tmux = TTYInspector.findTmuxExecutable() else {
+            throw XCTSkip("tmux not installed")
+        }
+        let tmpDir = "/tmp/tv-tmux-locale-\(getpid())"
+        try FileManager.default.createDirectory(
+            atPath: tmpDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let bareEnv: [String: String] = [
+            "HOME": "/Users/alice",
+            "USER": "alice",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMUX_TMPDIR": tmpDir
+        ]
+        defer {
+            let killProc = Process()
+            killProc.executableURL = URL(fileURLWithPath: tmux)
+            killProc.arguments = ["kill-server"]
+            killProc.environment = bareEnv
+            killProc.standardOutput = FileHandle.nullDevice
+            killProc.standardError = FileHandle.nullDevice
+            try? killProc.run()
+            killProc.waitUntilExit()
+            try? FileManager.default.removeItem(atPath: tmpDir)
+        }
+
+        let startProc = Process()
+        startProc.executableURL = URL(fileURLWithPath: tmux)
+        startProc.arguments = ["-f", "/dev/null", "new-session", "-d", "-s", "t", "sleep 10"]
+        startProc.environment = bareEnv
+        startProc.standardOutput = FileHandle.nullDevice
+        startProc.standardError = FileHandle.nullDevice
+        try startProc.run()
+        startProc.waitUntilExit()
+        XCTAssertEqual(startProc.terminationStatus, 0)
+
+        let out = TTYInspector.runTmuxCommand(
+            ["list-panes", "-a", "-F", "#{pane_id}\t#{pane_tty}\t#{pane_current_command}"],
+            environment: bareEnv
+        )
+        let firstLine = out.split(separator: "\n").first.map(String.init) ?? ""
+        let fields = firstLine.components(separatedBy: "\t")
+        XCTAssertEqual(fields.count, 3, "expected tab-delimited fields under bare env, got: \(firstLine)")
+        XCTAssertTrue(fields[0].hasPrefix("%"))
+        XCTAssertTrue(fields[1].hasPrefix("/dev/ttys"))
+        XCTAssertFalse(fields[2].isEmpty)
+    }
+
+    func testQuickAccessResignGuardSuppressesDismissDuringBiometricAndRestoresAfter() {
+        var guardState = QuickAccessResignGuard()
+        XCTAssertTrue(guardState.shouldDismissOnResignKey)
+
+        // Biometric prompt triggered while Quick Access is visible.
+        guardState.beginBiometric(quickAccessWasVisible: true)
+        XCTAssertFalse(guardState.shouldDismissOnResignKey)
+
+        let shouldReopen = guardState.finishBiometric()
+        XCTAssertTrue(shouldReopen)
+        // Stay suppressed during post-sheet refocus grace window.
+        XCTAssertFalse(guardState.shouldDismissOnResignKey)
+
+        guardState.completePostBiometricRefocus()
+        XCTAssertTrue(guardState.shouldDismissOnResignKey)
+
+        // Biometric prompt triggered when Quick Access was NOT visible.
+        guardState.beginBiometric(quickAccessWasVisible: false)
+        XCTAssertFalse(guardState.shouldDismissOnResignKey)
+        XCTAssertFalse(guardState.finishBiometric())
+        XCTAssertTrue(guardState.shouldDismissOnResignKey)
+    }
 }

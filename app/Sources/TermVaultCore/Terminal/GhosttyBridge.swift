@@ -144,16 +144,20 @@ public enum GhosttyBridge {
         _ = try runAppleScript(script)
     }
 
-    @MainActor
-    public static func focusTerminal(id: String) {
+    public static func focusTerminalScript(id: String) -> String {
         let escID = escapeAppleScriptLiteral(id)
-        let script = """
+        return """
         tell application "Ghostty"
             set targetTerm to first terminal whose id is "\(escID)"
             focus targetTerm
+            activate
         end tell
         """
-        _ = try? runAppleScript(script)
+    }
+
+    @MainActor
+    public static func focusTerminal(id: String) {
+        _ = try? runAppleScript(focusTerminalScript(id: id))
     }
 
     @MainActor

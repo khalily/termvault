@@ -1,6 +1,36 @@
 import AppKit
 import SwiftUI
 
+public struct QuickAccessResignGuard: Sendable {
+    public private(set) var isBiometricInProgress: Bool = false
+    public private(set) var shouldReopenAfterBiometric: Bool = false
+    private var isRefocusingAfterBiometric: Bool = false
+
+    public init() {}
+
+    public var shouldDismissOnResignKey: Bool {
+        !isBiometricInProgress && !isRefocusingAfterBiometric
+    }
+
+    public mutating func beginBiometric(quickAccessWasVisible: Bool) {
+        isBiometricInProgress = true
+        isRefocusingAfterBiometric = false
+        shouldReopenAfterBiometric = quickAccessWasVisible
+    }
+
+    public mutating func finishBiometric() -> Bool {
+        isBiometricInProgress = false
+        let reopen = shouldReopenAfterBiometric
+        shouldReopenAfterBiometric = false
+        isRefocusingAfterBiometric = reopen
+        return reopen
+    }
+
+    public mutating func completePostBiometricRefocus() {
+        isRefocusingAfterBiometric = false
+    }
+}
+
 private final class FloatingHUDPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -21,7 +51,7 @@ public final class QuickAccessPanelController {
     public func show() {
         if panel == nil {
             let content = QuickAccessView(model: model, onClose: { [weak self] in
-                self?.model.closeQuickAccessHUD()
+                self?.model.closeQuickAccessHUD(restorePreviousApp: true)
             })
             let hosting = NSHostingView(rootView: content)
             hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 420)
@@ -46,21 +76,22 @@ public final class QuickAccessPanelController {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor in
-                    self?.model.closeQuickAccessHUD()
+                    self?.model.handleQuickAccessResignKey()
                 }
             }
             self.panel = p
         }
 
-        if let p = panel, let screen = NSScreen.main {
+        if let p = panel, let screen = NSScreen.main ?? NSScreen.screens.first {
             let sf = screen.visibleFrame
             let x = sf.midX - p.frame.width / 2
             let y = sf.midY + sf.height * 0.14 - p.frame.height / 2
             p.setFrameOrigin(NSPoint(x: x, y: y))
             model.hudSessionID = UUID()
             model.isQuickAccessVisible = true
-            p.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            p.orderFrontRegardless()
+            p.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -71,8 +102,9 @@ public final class QuickAccessPanelController {
 
     public func focus() {
         guard let p = panel, p.isVisible else { return }
-        p.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        p.orderFrontRegardless()
+        p.makeKeyAndOrderFront(nil)
     }
 
     deinit {

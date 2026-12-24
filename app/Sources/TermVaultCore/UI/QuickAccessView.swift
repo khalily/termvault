@@ -72,6 +72,17 @@ public struct QuickAccessView: View {
                 refreshTOTPPreviews()
             }
         }
+        .onChange(of: model.isUnlocked) { _, unlocked in
+            if unlocked && model.isQuickAccessVisible {
+                query = ""
+                selectedIndex = 0
+                searchFocused = true
+                DispatchQueue.main.async {
+                    searchFocused = true
+                }
+                refreshTOTPPreviews()
+            }
+        }
     }
 
     @ViewBuilder

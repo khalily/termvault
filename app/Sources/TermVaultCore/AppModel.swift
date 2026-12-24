@@ -75,6 +75,7 @@ public final class AppModel: ObservableObject {
     @Published public var hudSessionID: UUID = UUID()
 
     private var activePromptKey: String?
+    private var quickAccessResignGuard = QuickAccessResignGuard()
 
     // In-memory master password cache ONLY while unlocked for external iCloud reload.
     private var activeMasterPassword: String?
@@ -341,13 +342,34 @@ public final class AppModel: ObservableObject {
     @discardableResult
     public func unlockWithTouchID(reason: String = "解锁 TermVault 终端密码库") async -> Bool {
         guard bioStore.isConfigured else { return false }
+        let quickAccessVisible = isQuickAccessVisible
+        quickAccessResignGuard.beginBiometric(quickAccessWasVisible: quickAccessVisible)
+        TVLog.info("AppModel", "Starting Touch ID unlock quickAccessVisible=\(quickAccessVisible)")
         isBusy = true
         unlockError = nil
-        defer { isBusy = false }
+        var unlocked = false
+        defer {
+            isBusy = false
+            let shouldReopen = quickAccessResignGuard.finishBiometric()
+            if shouldReopen {
+                TVLog.info("AppModel", "Restoring Quick Access after Touch ID unlocked=\(unlocked)")
+                quickAccessController?.show()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        if self.isQuickAccessVisible {
+                            self.focusQuickAccessHUD()
+                        }
+                        self.quickAccessResignGuard.completePostBiometricRefocus()
+                    }
+                }
+            }
+        }
 
         do {
             let pw = try await bioStore.unlockMasterPassword(reason: reason)
-            return await unlockWithPassword(pw, enableTouchID: false)
+            unlocked = await unlockWithPassword(pw, enableTouchID: false)
+            return unlocked
         } catch {
             unlockError = "Touch ID 未通过，可输入主密码解锁"
             logger.info("Touch ID unlock cancelled/failed: \(error.localizedDescription, privacy: .public)")
@@ -611,10 +633,22 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    public func closeQuickAccessHUD() {
+    public func handleQuickAccessResignKey() {
+        if !quickAccessResignGuard.shouldDismissOnResignKey {
+            TVLog.info("AppModel", "Suppressed Quick Access dismiss during Touch ID")
+            return
+        }
+        closeQuickAccessHUD()
+    }
+
+    public func closeQuickAccessHUD(restorePreviousApp: Bool = false) {
+        let previousPID = lastCapturedTerminal?.appPID ?? 0
         promptWatcher.markHandled(promptKey: activePromptKey)
         activePromptKey = nil
         quickAccessController?.hide()
+        if restorePreviousApp && previousPID > 0 {
+            reactivateApp(pid: previousPID)
+        }
     }
 
     public func focusQuickAccessHUD() {
@@ -708,7 +742,10 @@ public final class AppModel: ObservableObject {
             // Tier 2: Direct Ghostty AppleScript injection (only prompts TCC once on explicit user Enter).
             if term.appBundleID == GhosttyBridge.bundleIdentifier, !term.tty.isEmpty {
                 if let ghosttyTermID = try? GhosttyBridge.resolveTerminalID(forTTY: term.tty) {
+                    reactivateApp(pid: term.appPID)
+                    GhosttyBridge.focusTerminal(id: ghosttyTermID)
                     try await sequenceExecutor.execute(steps: steps, terminalID: ghosttyTermID)
+                    reactivateApp(pid: term.appPID)
                     GhosttyBridge.focusTerminal(id: ghosttyTermID)
                     TVLog.info("AppModel", "Injected entry=\(entry.title) via Ghostty AppleScript tty=\(term.tty)")
                     showToast("已安全注入 \(entry.title)")
@@ -739,7 +776,8 @@ public final class AppModel: ObservableObject {
 
     private func reactivateApp(pid: pid_t) {
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
-        app.activate(options: [])
+        NSApp.yieldActivation(to: app)
+        app.activate()
     }
 
     public func copyPassword(_ entry: EntrySummary) async {
