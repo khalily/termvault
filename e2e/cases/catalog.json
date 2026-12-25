@@ -165,6 +165,40 @@
       }
     },
     {
+      "id": "direct_ssh_remote_kinit",
+      "suite": "terminal_hud",
+      "title": "Direct Ghostty (no tmux) remote SSH kinit prompt auto-popup and AppleScript injection",
+      "tier": "cua_required",
+      "trigger": "direct_ssh_remote_kinit",
+      "entry": null,
+      "cua": {
+        "expect_popup": true,
+        "target_app_name": "TermVault E2E",
+        "expect_banner_contains_any": [
+          "检测到无回显密码框",
+          "远端会话 Raw 模式"
+        ],
+        "expect_top_entry": "kinit",
+        "action": "press_return"
+      },
+      "verify": {
+        "marker_file": "direct_ssh_remote_kinit.ok",
+        "check_klist": false,
+        "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
+        "log_must_contain": [
+          "Detected prompt",
+          "Injected entry=kinit via Ghostty AppleScript"
+        ],
+        "log_must_contain_any": [
+          "key=direct-ax|",
+          "key=direct-title|"
+        ],
+        "log_must_not_contain": [
+          "Fallback concealed copy"
+        ]
+      }
+    },
+    {
       "id": "direct_ghostty_kinit",
       "suite": "terminal_hud",
       "title": "Direct Ghostty (no tmux) kinit prompt auto-popup and AppleScript injection",

@@ -196,6 +196,23 @@ class TestCatalogSchema(unittest.TestCase):
             self.assertIsInstance(case.get("cua"), dict, f"invalid cua dict for {cid}")
             self.assertIsInstance(case.get("verify"), dict, f"invalid verify dict for {cid}")
 
+    def test_direct_ssh_remote_kinit_case_contract(self) -> None:
+        catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+        by_id = {c["id"]: c for c in catalog["cases"]}
+        self.assertIn("direct_ssh_remote_kinit", by_id)
+        case = by_id["direct_ssh_remote_kinit"]
+        self.assertEqual(case["suite"], "terminal_hud")
+        self.assertEqual(case["tier"], "cua_required")
+        self.assertEqual(case["trigger"], "direct_ssh_remote_kinit")
+        self.assertEqual(
+            case["cua"].get("expect_banner_contains_any"),
+            ["检测到无回显密码框", "远端会话 Raw 模式"],
+        )
+        self.assertEqual(
+            case["verify"].get("log_must_contain_any"),
+            ["key=direct-ax|", "key=direct-title|"],
+        )
+
 
 class TestReviewHardening(unittest.TestCase):
     def test_parse_git_name_status_z_handles_renames_spaces_and_unicode(self) -> None:
@@ -544,6 +561,103 @@ class TestReviewHardening(unittest.TestCase):
         self.assertNotIn("secret-host", out)
         self.assertNotIn("my-secret", out)
         self.assertNotIn("/secret/path", out)
+
+    def test_trigger_direct_ssh_remote_kinit_timeout_closes_window(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-trig-timeout.") as td:
+            run_dir = Path(td) / "tv-e2e.trig"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            (run_dir / "smoke.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            (run_dir / "ssh-server.log").write_text("", encoding="utf-8")
+            harness.save_manifest(run_dir, {"run_dir": str(run_dir.resolve())})
+
+            args = argparse.Namespace(
+                run_dir=str(run_dir),
+                case="direct_ssh_remote_kinit",
+                backend="ghostty-applescript",
+            )
+            fake_clock = iter([0.0, 0.5, 9.0])
+            with (
+                mock.patch.object(harness, "_open_ghostty_window", return_value=(True, "win-123")),
+                mock.patch.object(harness, "_close_ghostty_window", return_value=True) as mock_close,
+                mock.patch.object(harness.time, "monotonic", side_effect=lambda: next(fake_clock)),
+                mock.patch.object(harness.time, "sleep"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    harness.cmd_trigger(args)
+            mock_close.assert_called_once_with("win-123")
+            saved = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIsNone(saved.get("direct_ghostty_window_id"))
+
+    def test_cleanup_keep_logs_removes_temp_key_suffixes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-clean-tmp.") as td:
+            run_dir = Path(td) / "tv-e2e.tmpkeys"
+            run_dir.mkdir()
+            harness.save_manifest(run_dir, {"run_dir": str(run_dir.resolve())})
+            for name in ("remote_kinit.pem", "remote_kinit.pem.tmp", "remote_kinit.pub", "remote_kinit.pub.tmp"):
+                (run_dir / name).write_text("dummy\n", encoding="utf-8")
+
+            args = argparse.Namespace(run_dir=str(run_dir), keep_logs=True)
+            with mock.patch.object(harness.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                rc = harness.cmd_cleanup(args)
+            self.assertEqual(rc, 0)
+            for name in ("remote_kinit.pem", "remote_kinit.pem.tmp", "remote_kinit.pub", "remote_kinit.pub.tmp"):
+                self.assertFalse((run_dir / name).exists(), f"{name} should be deleted")
+            self.assertTrue((run_dir / ".keep-logs").is_file())
+
+    def test_trigger_direct_ssh_remote_kinit_preserves_window_id_when_previous_close_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-trig-prev.") as td:
+            run_dir = Path(td) / "tv-e2e.prev"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            (run_dir / "smoke.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_dir": str(run_dir.resolve()),
+                    "direct_ghostty_window_id": "win-prev",
+                },
+            )
+            args = argparse.Namespace(
+                run_dir=str(run_dir),
+                case="direct_ssh_remote_kinit",
+                backend="ghostty-applescript",
+            )
+            with (
+                mock.patch.object(harness, "_close_ghostty_window", return_value=False) as mock_close,
+                mock.patch.object(harness, "_open_ghostty_window") as mock_open,
+            ):
+                with self.assertRaises(RuntimeError):
+                    harness.cmd_trigger(args)
+            mock_close.assert_called_once_with("win-prev")
+            mock_open.assert_not_called()
+            saved = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("direct_ghostty_window_id"), "win-prev")
+
+    def test_cleanup_keep_logs_removes_keys_even_when_ghostty_close_times_out(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-clean-timeout.") as td:
+            run_dir = Path(td) / "tv-e2e.timeout"
+            run_dir.mkdir()
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_dir": str(run_dir.resolve()),
+                    "direct_ghostty_window_id": "win-stuck",
+                },
+            )
+            for name in ("remote_kinit.pem", "remote_kinit.pem.tmp", "remote_kinit.pub", "remote_kinit.pub.tmp"):
+                (run_dir / name).write_text("dummy\n", encoding="utf-8")
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] == harness.OSASCRIPT_BIN:
+                    raise subprocess.TimeoutExpired(cmd, timeout=10)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            args = argparse.Namespace(run_dir=str(run_dir), keep_logs=True)
+            with mock.patch.object(harness.subprocess, "run", side_effect=fake_run):
+                rc = harness.cmd_cleanup(args)
+            self.assertEqual(rc, 0)
+            for name in ("remote_kinit.pem", "remote_kinit.pem.tmp", "remote_kinit.pub", "remote_kinit.pub.tmp"):
+                self.assertFalse((run_dir / name).exists(), f"{name} should be deleted")
+            self.assertTrue((run_dir / ".keep-logs").is_file())
 
 
 if __name__ == "__main__":

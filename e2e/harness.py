@@ -606,6 +606,23 @@ def start_loopback_kdc(run_dir: Path, run_id: str) -> Tuple[int, int]:
 
 
 def start_loopback_ssh(run_dir: Path, run_id: str, fixture_bin: Path) -> Tuple[int, int]:
+    remote_kinit_pem = run_dir / "remote_kinit.pem"
+    remote_kinit_pub = run_dir / "remote_kinit.pub"
+    run_checked(
+        [
+            str(fixture_bin),
+            "generate-ephemeral-key",
+            "--output",
+            str(remote_kinit_pem),
+            "--comment",
+            "remote-kinit@example.com",
+        ]
+    )
+    os.chmod(remote_kinit_pem, 0o600)
+    pub_res = run_checked(["/usr/bin/ssh-keygen", "-y", "-f", str(remote_kinit_pem)])
+    remote_kinit_pub.write_bytes(pub_res.stdout)
+    os.chmod(remote_kinit_pub, 0o600)
+
     ready_file = run_dir / "ssh-server.ready"
     log_file = open(run_dir / "ssh-server.log", "ab")
     try:
@@ -619,6 +636,11 @@ def start_loopback_ssh(run_dir: Path, run_id: str, fixture_bin: Path) -> Tuple[i
                 "alice",
                 "--ready-file",
                 str(ready_file),
+                "--remote-kinit-user",
+                "remote-kinit",
+                "--remote-kinit-authorized-key-file",
+                str(remote_kinit_pub),
+                "--remote-kinit-password-stdin",
             ],
             stdin=subprocess.PIPE,
             stdout=log_file,
@@ -630,7 +652,8 @@ def start_loopback_ssh(run_dir: Path, run_id: str, fixture_bin: Path) -> Tuple[i
 
     assert proc.stdin is not None
     ecs_pw = derive_secret(run_id, "ecs")
-    proc.stdin.write((ecs_pw + "\n").encode("utf-8"))
+    kinit_pw = derive_secret(run_id, "kinit")
+    proc.stdin.write((ecs_pw + "\n" + kinit_pw + "\n").encode("utf-8"))
     proc.stdin.close()
 
     deadline = time.monotonic() + 10.0
@@ -677,6 +700,23 @@ def start_loopback_ssh(run_dir: Path, run_id: str, fixture_bin: Path) -> Tuple[i
                 "    StrictHostKeyChecking yes",
                 "    RemoteCommand termvault-smoke",
                 "",
+                "Host remote-kinit",
+                "    HostName 127.0.0.1",
+                f"    Port {port}",
+                "    User remote-kinit",
+                "    IdentityAgent none",
+                "    IdentitiesOnly yes",
+                f"    IdentityFile {remote_kinit_pem}",
+                "    PubkeyAuthentication yes",
+                "    PasswordAuthentication no",
+                "    KbdInteractiveAuthentication no",
+                "    PreferredAuthentications publickey",
+                "    RequestTTY force",
+                "    ConnectTimeout 5",
+                f"    UserKnownHostsFile {known_hosts}",
+                "    GlobalKnownHostsFile /dev/null",
+                "    StrictHostKeyChecking yes",
+                "",
             ]
         ),
         encoding="utf-8",
@@ -713,6 +753,10 @@ def write_helper_scripts(run_dir: Path) -> None:
                 f'    "{SSH_BIN}" -F "$root/ssh_config" ecs',
                 '    /usr/bin/touch "$root/ssh.ok"',
                 "    ;;",
+                "  direct_ssh_remote_kinit)",
+                f'    "{SSH_BIN}" -F "$root/ssh_config" remote-kinit',
+                '    /usr/bin/touch "$root/direct_ssh_remote_kinit.ok"',
+                "    ;;",
                 "  plain)",
                 "    /bin/stty icanon echo 2>/dev/null || true",
                 '    /usr/bin/touch "$root/plain.ok"',
@@ -720,7 +764,7 @@ def write_helper_scripts(run_dir: Path) -> None:
                 "    /bin/sleep 4",
                 "    ;;",
                 "  *)",
-                '    echo "Usage: smoke.sh {kinit|direct_kinit|ssh|plain}" >&2',
+                '    echo "Usage: smoke.sh {kinit|direct_kinit|ssh|direct_ssh_remote_kinit|plain}" >&2',
                 "    exit 2",
                 "    ;;",
                 "esac",
@@ -861,7 +905,12 @@ def _pty_auth_probe(smoke_sh: Path, mode: str, expected: bytes, secret: str) -> 
             if not chunk:
                 break
             output.extend(chunk)
-            if not sent and b"password:" in output.lower():
+            low = output.lower()
+            pw_for_idx = low.rfind(b"password for ")
+            prompt_seen = (b"password:" in low) or (
+                pw_for_idx != -1 and b":" in low[pw_for_idx:]
+            )
+            if not sent and prompt_seen:
                 os.write(fd, (secret + "\n").encode("utf-8"))
                 sent = True
         if not sent or expected not in output:
@@ -987,6 +1036,15 @@ def cmd_probe(args: argparse.Namespace) -> int:
     _pty_auth_probe(smoke_sh, "ssh", b"TERMVAULT_SSH_OK", derive_secret(run_id, "ecs"))
     print("[probe] ssh PTY probe passed")
     (run_dir / "ssh.ok").unlink(missing_ok=True)
+
+    _pty_auth_probe(
+        smoke_sh,
+        "direct_ssh_remote_kinit",
+        b"TERMVAULT_REMOTE_KINIT_OK",
+        derive_secret(run_id, "kinit"),
+    )
+    print("[probe] direct_ssh_remote_kinit PTY probe passed")
+    (run_dir / "direct_ssh_remote_kinit.ok").unlink(missing_ok=True)
 
     _probe_vaultcore_rpc(run_dir, manifest)
 
@@ -1294,9 +1352,9 @@ end tell
     return res.returncode == 0 and res.stdout.strip() == "ok"
 
 
-def _close_ghostty_window(window_id: Optional[str]) -> None:
+def _close_ghostty_window(window_id: Optional[str]) -> bool:
     if not window_id:
-        return
+        return True
     esc_id = _applescript_escape(window_id)
     script = f'''
 tell application "Ghostty"
@@ -1309,12 +1367,17 @@ tell application "Ghostty"
     return "missing"
 end tell
 '''
-    subprocess.run(
-        [OSASCRIPT_BIN, "-e", script],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=10,
-    )
+    try:
+        res = subprocess.run(
+            [OSASCRIPT_BIN, "-e", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0 and res.stdout.strip() in ("closed", "missing")
 
 
 def _record_case_offset(run_dir: Path, case_id: str) -> None:
@@ -1468,6 +1531,45 @@ def cmd_trigger(args: argparse.Namespace) -> int:
         return 0
 
     smoke_sh = run_dir / "smoke.sh"
+
+    if trigger == "direct_ssh_remote_kinit":
+        cmd = f'/bin/bash "{smoke_sh}" direct_ssh_remote_kinit'
+        if args.backend == "manual":
+            print("TRIGGER_MODE=manual")
+            print(f"RUN_IN_GHOSTTY={cmd}")
+            return 3
+        prev_win = manifest.get("direct_ghostty_window_id")
+        if prev_win:
+            if not _close_ghostty_window(prev_win):
+                raise RuntimeError(
+                    f"failed to close previous direct Ghostty window {prev_win}; preserving id in manifest"
+                )
+            manifest["direct_ghostty_window_id"] = None
+            save_manifest(run_dir, manifest)
+        ssh_log = run_dir / "ssh-server.log"
+        ssh_log_offset = ssh_log.stat().st_size if ssh_log.is_file() else 0
+        ok, info = _open_ghostty_window(cmd, ["LC_ALL=C"])
+        if not ok:
+            if args.backend == "auto":
+                print(f"TRIGGER_MODE=manual reason={info}")
+                print(f"RUN_IN_GHOSTTY={cmd}")
+                return 3
+            raise RuntimeError(f"Ghostty AppleScript failed: {info}")
+        manifest["direct_ghostty_window_id"] = info
+        save_manifest(run_dir, manifest)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if ssh_log.is_file():
+                with open(ssh_log, "rb") as fh:
+                    fh.seek(ssh_log_offset)
+                    if "SSH_FIXTURE_REMOTE_KINIT_PROMPTED" in fh.read().decode("utf-8", errors="replace"):
+                        print(f"PROMPT_READY=true mode=direct_ssh_remote_kinit window_id={info}")
+                        return 0
+            time.sleep(0.1)
+        if _close_ghostty_window(info):
+            manifest["direct_ghostty_window_id"] = None
+            save_manifest(run_dir, manifest)
+        raise RuntimeError("timed out waiting for SSH_FIXTURE_REMOTE_KINIT_PROMPTED")
 
     if trigger == "direct_kinit":
         cmd = f'/bin/bash "{smoke_sh}" direct_kinit'
@@ -2022,6 +2124,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 if needle in line and line not in matched_lines:
                     matched_lines.append(line)
 
+    any_needles = verify_cfg.get("log_must_contain_any") or []
+    if any_needles:
+        matched_any = False
+        for needle in any_needles:
+            if needle in log_slice:
+                matched_any = True
+                for line in log_slice.splitlines():
+                    if needle in line and line not in matched_lines:
+                        matched_lines.append(line)
+        if not matched_any:
+            failures.append(f"log missing any of expected texts: {any_needles}")
+
     for forbidden in verify_cfg.get("log_must_not_contain", []):
         if forbidden in log_slice:
             failures.append(f"log contained forbidden text: {forbidden}")
@@ -2148,6 +2262,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             "*.kdbx",
             "Backups",
             "*.pem",
+            "*.pem.tmp",
+            "*.pub",
+            "*.pub.tmp",
             "ephemeral_ssh_key.fp",
             "mkey",
             "principal*",

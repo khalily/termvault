@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -17,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -241,26 +241,70 @@ func createVault(outputPath string, spec vaultSpec) (int, error) {
 }
 
 type sshServerConfig struct {
-	ListenAddr string
-	User       string
-	Timeout    time.Duration
-	OKBanner   string
-	ReadyFile  string
-	Password   []byte
+	ListenAddr               string
+	User                     string
+	Timeout                  time.Duration
+	OKBanner                 string
+	ReadyFile                string
+	Password                 []byte
+	RemoteKinitUser          string
+	RemoteKinitAuthorizedKey ssh.PublicKey
+	RemoteKinitPassword      []byte
 }
 
+const maxSecretLineBytes = 4096
+
 type runningSSHServer struct {
-	Addr     string
-	Port     int
-	HostKey  string
-	listener net.Listener
-	done     chan struct{}
+	Addr           string
+	Port           int
+	HostKey        string
+	listener       net.Listener
+	shutdownCancel context.CancelFunc
+	done           chan struct{}
 }
 
 func (s *runningSSHServer) Close() error {
+	if s.shutdownCancel != nil {
+		s.shutdownCancel()
+	}
 	err := s.listener.Close()
 	<-s.done
 	return err
+}
+
+func readSecretLine(r io.Reader, maxLen int) ([]byte, error) {
+	buf := make([]byte, maxLen)
+	one := make([]byte, 1)
+	defer mem.ZeroBytes(one)
+	length := 0
+	for {
+		n, err := r.Read(one)
+		if n > 0 {
+			b := one[0]
+			one[0] = 0
+			if b == '\n' {
+				break
+			}
+			if length >= maxLen {
+				mem.ZeroBytes(buf)
+				return nil, fmt.Errorf("secret input exceeds %d bytes", maxLen)
+			}
+			buf[length] = b
+			length++
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			mem.ZeroBytes(buf)
+			return nil, err
+		}
+	}
+	for length > 0 && buf[length-1] == '\r' {
+		buf[length-1] = 0
+		length--
+	}
+	return buf[:length], nil
 }
 
 func runSSHServer(args []string, stdin io.Reader, stdout io.Writer) error {
@@ -270,18 +314,54 @@ func runSSHServer(args []string, stdin io.Reader, stdout io.Writer) error {
 	timeout := fs.Duration("timeout", 12*time.Minute, "server auto-shutdown timeout")
 	okBanner := fs.String("ok-banner", "TERMVAULT_SSH_OK", "banner printed on exec channel")
 	readyFile := fs.String("ready-file", "", "optional path to write SSH_FIXTURE_READY line atomically")
+	remoteKinitUser := fs.String("remote-kinit-user", "", "optional pubkey user for simulated remote kinit PTY prompt")
+	remoteKinitAuthKeyFile := fs.String("remote-kinit-authorized-key-file", "", "authorized public key file for --remote-kinit-user")
+	remoteKinitPwStdin := fs.Bool("remote-kinit-password-stdin", false, "read second password line from stdin for --remote-kinit-user")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	line, err := bufio.NewReader(stdin).ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	rkUser := strings.TrimSpace(*remoteKinitUser)
+	rkKeyFile := strings.TrimSpace(*remoteKinitAuthKeyFile)
+	anyRemote := rkUser != "" || rkKeyFile != "" || *remoteKinitPwStdin
+	var rkPubKey ssh.PublicKey
+	if anyRemote {
+		if rkUser == "" || rkKeyFile == "" || !*remoteKinitPwStdin {
+			return errors.New("--remote-kinit-user, --remote-kinit-authorized-key-file, and --remote-kinit-password-stdin must all be provided together")
+		}
+		if rkUser == strings.TrimSpace(*user) {
+			return fmt.Errorf("--remote-kinit-user %q must differ from --user %q", rkUser, strings.TrimSpace(*user))
+		}
+		pubBytes, err := os.ReadFile(rkKeyFile)
+		if err != nil {
+			return fmt.Errorf("read remote kinit authorized key %s: %w", rkKeyFile, err)
+		}
+		parsedKey, _, _, _, err := ssh.ParseAuthorizedKey(pubBytes)
+		if err != nil {
+			return fmt.Errorf("parse remote kinit authorized key %s: %w", rkKeyFile, err)
+		}
+		rkPubKey = parsedKey
+	}
+
+	pw, err := readSecretLine(stdin, maxSecretLineBytes)
+	defer mem.ZeroBytes(pw)
+	if err != nil {
 		return fmt.Errorf("read expected password from stdin: %w", err)
 	}
-	pw := []byte(strings.TrimRight(line, "\r\n"))
-	defer mem.ZeroBytes(pw)
 	if len(pw) == 0 {
 		return errors.New("expected non-empty password on stdin")
+	}
+
+	var rkPW []byte
+	if anyRemote {
+		rkPW, err = readSecretLine(stdin, maxSecretLineBytes)
+		defer mem.ZeroBytes(rkPW)
+		if err != nil {
+			return fmt.Errorf("read remote kinit password from stdin: %w", err)
+		}
+		if len(rkPW) == 0 {
+			return errors.New("expected non-empty second password line on stdin for --remote-kinit-password-stdin")
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -293,12 +373,15 @@ func runSSHServer(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	srv, err := startSSHServer(ctx, sshServerConfig{
-		ListenAddr: *listenAddr,
-		User:       *user,
-		Timeout:    *timeout,
-		OKBanner:   *okBanner,
-		ReadyFile:  *readyFile,
-		Password:   pw,
+		ListenAddr:               *listenAddr,
+		User:                     *user,
+		Timeout:                  *timeout,
+		OKBanner:                 *okBanner,
+		ReadyFile:                *readyFile,
+		Password:                 pw,
+		RemoteKinitUser:          rkUser,
+		RemoteKinitAuthorizedKey: rkPubKey,
+		RemoteKinitPassword:      rkPW,
 	}, stdout)
 	if err != nil {
 		return err
@@ -326,64 +409,151 @@ func writeAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, perm); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func startSSHServer(ctx context.Context, cfg sshServerConfig, eventOut io.Writer) (*runningSSHServer, error) {
 	expected := append([]byte(nil), cfg.Password...)
+	expectedRemoteKinit := append([]byte(nil), cfg.RemoteKinitPassword...)
+	baseUser := strings.TrimSpace(cfg.User)
+	rkUser := strings.TrimSpace(cfg.RemoteKinitUser)
+	if rkUser != "" && rkUser == baseUser {
+		mem.ZeroBytes(expected)
+		mem.ZeroBytes(expectedRemoteKinit)
+		return nil, fmt.Errorf("remote kinit user %q must differ from SSH user %q", rkUser, baseUser)
+	}
+
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		mem.ZeroBytes(expected)
+		mem.ZeroBytes(expectedRemoteKinit)
 		return nil, fmt.Errorf("generate ephemeral ed25519 host key: %w", err)
 	}
 	signer, err := ssh.NewSignerFromKey(key)
 	if err != nil {
 		mem.ZeroBytes(expected)
+		mem.ZeroBytes(expectedRemoteKinit)
 		return nil, fmt.Errorf("build SSH host signer: %w", err)
 	}
 
+	maxAuthTries := 1
+	if rkUser != "" {
+		if cfg.RemoteKinitAuthorizedKey == nil || len(expectedRemoteKinit) == 0 {
+			mem.ZeroBytes(expected)
+			mem.ZeroBytes(expectedRemoteKinit)
+			return nil, errors.New("remote kinit user requires authorized key and password")
+		}
+		maxAuthTries = 3
+	}
+
+	var eventMu sync.Mutex
+	emitEvent := func(msg string) {
+		eventMu.Lock()
+		_, _ = fmt.Fprintln(eventOut, msg)
+		eventMu.Unlock()
+	}
+
 	sshCfg := &ssh.ServerConfig{
-		MaxAuthTries: 1,
+		MaxAuthTries: maxAuthTries,
 		PasswordCallback: func(meta ssh.ConnMetadata, supplied []byte) (*ssh.Permissions, error) {
-			if meta.User() != cfg.User || subtle.ConstantTimeCompare(expected, supplied) != 1 {
-				_, _ = fmt.Fprintln(eventOut, "SSH_FIXTURE_PASSWORD_REJECTED")
+			if meta.User() != baseUser || subtle.ConstantTimeCompare(expected, supplied) != 1 {
+				emitEvent("SSH_FIXTURE_PASSWORD_REJECTED")
 				return nil, errors.New("synthetic authentication failed")
 			}
-			_, _ = fmt.Fprintln(eventOut, "SSH_FIXTURE_PASSWORD_ACCEPTED")
+			emitEvent("SSH_FIXTURE_PASSWORD_ACCEPTED")
 			return nil, nil
 		},
+	}
+	if rkUser != "" {
+		expectedPubWire := cfg.RemoteKinitAuthorizedKey.Marshal()
+		sshCfg.PublicKeyCallback = func(meta ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
+			if meta.User() != rkUser || subtle.ConstantTimeCompare(expectedPubWire, pub.Marshal()) != 1 {
+				emitEvent("SSH_FIXTURE_REMOTE_KINIT_PUBKEY_REJECTED")
+				return nil, errors.New("synthetic public key authentication failed")
+			}
+			return &ssh.Permissions{Extensions: map[string]string{"mode": "remote-kinit"}}, nil
+		}
 	}
 	sshCfg.AddHostKey(signer)
 
 	ln, err := net.Listen("tcp4", cfg.ListenAddr)
 	if err != nil {
 		mem.ZeroBytes(expected)
+		mem.ZeroBytes(expectedRemoteKinit)
 		return nil, fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
 		_ = ln.Close()
 		mem.ZeroBytes(expected)
+		mem.ZeroBytes(expectedRemoteKinit)
 		return nil, fmt.Errorf("unexpected listener address type %T", ln.Addr())
+	}
+
+	shutdownCtx, shutdownCancel := context.WithCancel(ctx)
+	var (
+		connMu      sync.Mutex
+		activeConns = make(map[net.Conn]struct{})
+		closed      bool
+		wg          sync.WaitGroup
+	)
+	closeAllConns := func() {
+		connMu.Lock()
+		closed = true
+		toClose := make([]net.Conn, 0, len(activeConns))
+		for c := range activeConns {
+			toClose = append(toClose, c)
+		}
+		connMu.Unlock()
+		for _, c := range toClose {
+			_ = c.Close()
+		}
 	}
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer mem.ZeroBytes(expected)
+		defer shutdownCancel()
 		go func() {
-			<-ctx.Done()
+			<-shutdownCtx.Done()
 			_ = ln.Close()
+			closeAllConns()
 		}()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
-				return
+				break
 			}
-			go handleSSHConn(conn, sshCfg, cfg.OKBanner)
+			connMu.Lock()
+			if closed {
+				connMu.Unlock()
+				_ = conn.Close()
+				break
+			}
+			activeConns[conn] = struct{}{}
+			wg.Add(1)
+			connMu.Unlock()
+			go func(c net.Conn) {
+				defer func() {
+					connMu.Lock()
+					delete(activeConns, c)
+					connMu.Unlock()
+					wg.Done()
+				}()
+				handleSSHConn(c, sshCfg, cfg.OKBanner, expectedRemoteKinit, emitEvent)
+			}(conn)
 		}
+		closeAllConns()
+		wg.Wait()
+		mem.ZeroBytes(expected)
+		mem.ZeroBytes(expectedRemoteKinit)
 	}()
 
 	hostKey := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
@@ -392,11 +562,12 @@ func startSSHServer(ctx context.Context, cfg sshServerConfig, eventOut io.Writer
 	}
 
 	return &runningSSHServer{
-		Addr:     ln.Addr().String(),
-		Port:     tcpAddr.Port,
-		HostKey:  hostKey,
-		listener: ln,
-		done:     done,
+		Addr:           ln.Addr().String(),
+		Port:           tcpAddr.Port,
+		HostKey:        hostKey,
+		listener:       ln,
+		shutdownCancel: shutdownCancel,
+		done:           done,
 	}, nil
 }
 
@@ -550,7 +721,7 @@ func runSSHAgentSign(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func handleSSHConn(raw net.Conn, cfg *ssh.ServerConfig, okBanner string) {
+func handleSSHConn(raw net.Conn, cfg *ssh.ServerConfig, okBanner string, expectedRemoteKinit []byte, emitEvent func(string)) {
 	defer raw.Close()
 	_ = raw.SetDeadline(time.Now().Add(5 * time.Minute))
 	conn, channels, requests, err := ssh.NewServerConn(raw, cfg)
@@ -559,6 +730,8 @@ func handleSSHConn(raw net.Conn, cfg *ssh.ServerConfig, okBanner string) {
 	}
 	defer conn.Close()
 	go ssh.DiscardRequests(requests)
+
+	isRemoteKinit := conn.Permissions != nil && conn.Permissions.Extensions["mode"] == "remote-kinit"
 
 	for newChan := range channels {
 		if newChan.ChannelType() != "session" {
@@ -571,14 +744,105 @@ func handleSSHConn(raw net.Conn, cfg *ssh.ServerConfig, okBanner string) {
 		}
 		func() {
 			defer session.Close()
+			if !isRemoteKinit {
+				for req := range chReqs {
+					_ = req.Reply(req.Type == "exec", nil)
+					if req.Type == "exec" {
+						_, _ = fmt.Fprintln(session, okBanner)
+						_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+						return
+					}
+				}
+				return
+			}
+
 			for req := range chReqs {
-				_ = req.Reply(req.Type == "exec", nil)
-				if req.Type == "exec" {
-					_, _ = fmt.Fprintln(session, okBanner)
-					_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+				switch req.Type {
+				case "pty-req", "window-change", "env":
+					if req.WantReply {
+						_ = req.Reply(true, nil)
+					}
+				case "shell":
+					if req.WantReply {
+						_ = req.Reply(true, nil)
+					}
+					go func() {
+						for extra := range chReqs {
+							if extra.WantReply {
+								_ = extra.Reply(extra.Type == "window-change" || extra.Type == "env" || extra.Type == "pty-req", nil)
+							}
+						}
+					}()
+					handleRemoteKinitShell(session, expectedRemoteKinit, emitEvent)
 					return
+				default:
+					if req.WantReply {
+						_ = req.Reply(false, nil)
+					}
 				}
 			}
 		}()
 	}
+}
+
+func handleRemoteKinitShell(session ssh.Channel, expected []byte, emitEvent func(string)) {
+	_, _ = io.WriteString(session, "\x1b]0;kinit\x07\r\nPassword for alice@EXAMPLE.COM: ")
+	emitEvent("SSH_FIXTURE_REMOTE_KINIT_PROMPTED")
+
+	supplied := make([]byte, maxSecretLineBytes)
+	defer mem.ZeroBytes(supplied)
+	one := make([]byte, 1)
+	defer mem.ZeroBytes(one)
+	length := 0
+	for {
+		n, err := session.Read(one)
+		if n > 0 {
+			b := one[0]
+			one[0] = 0
+			if b == 0x03 { // Ctrl-C
+				_, _ = io.WriteString(session, "\r\nTERMVAULT_REMOTE_KINIT_DENIED\r\n")
+				emitEvent("SSH_FIXTURE_REMOTE_KINIT_REJECTED")
+				_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{130}))
+				return
+			}
+			if b == '\r' || b == '\n' {
+				break
+			}
+			if b == 0x7f || b == 0x08 {
+				if length > 0 {
+					length--
+					supplied[length] = 0
+				}
+				continue
+			}
+			if length >= maxSecretLineBytes {
+				_, _ = io.WriteString(session, "\r\nTERMVAULT_REMOTE_KINIT_DENIED\r\n")
+				emitEvent("SSH_FIXTURE_REMOTE_KINIT_REJECTED")
+				_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{1}))
+				return
+			}
+			supplied[length] = b
+			length++
+		}
+		if err != nil {
+			_, _ = io.WriteString(session, "\r\nTERMVAULT_REMOTE_KINIT_DENIED\r\n")
+			emitEvent("SSH_FIXTURE_REMOTE_KINIT_REJECTED")
+			_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{1}))
+			return
+		}
+	}
+
+	for length > 0 && supplied[length-1] == '\r' {
+		length--
+		supplied[length] = 0
+	}
+	if len(expected) > 0 && subtle.ConstantTimeCompare(expected, supplied[:length]) == 1 {
+		_, _ = io.WriteString(session, "\r\nTERMVAULT_REMOTE_KINIT_OK\r\n")
+		emitEvent("SSH_FIXTURE_REMOTE_KINIT_ACCEPTED")
+		_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+		return
+	}
+	_, _ = io.WriteString(session, "\r\nTERMVAULT_REMOTE_KINIT_DENIED\r\n")
+	emitEvent("SSH_FIXTURE_REMOTE_KINIT_REJECTED")
+	_, _ = session.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{1}))
 }

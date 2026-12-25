@@ -2,7 +2,7 @@
 
 本文件定义 T3 Code 中由 AGY 委托 Codex 子代理执行桌面端到端（L3）测试的标准步骤、安全护栏与报告格式，覆盖双套件：
 
-- **`terminal_hud` 套件**（`tier == "cua_required"`，4 条）：后台模式 Ghostty + 隔离 `tmux` 密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出与明文防误输。
+- **`terminal_hud` 套件**（`tier == "cua_required"`，5 条）：后台模式 Ghostty + 隔离 `tmux` 密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出、明文防误输，以及直连 Ghostty（非 `tmux`）远端 SSH `kinit` 密码提示自动识别与 AppleScript 注入。
 - **`app_window` 套件**（`tier == "cua_window"`，12 条）：主窗口三栏导航、搜索、密码详情/显隐重置/隐匿复制、新建与编辑（含 KDBX 历史）、软删除与恢复、SSH 密钥生成与导入编辑、工具栏 Quick Access HUD、设置与快照备份、SSH Agent 签名授权拒绝/允许、冲突副本无损合并以及锁库/解锁闭环。
 
 ## 安全护栏（必须全程遵守）
@@ -50,30 +50,33 @@ python3 e2e/harness.py check-screen
    - 全部通过：`python3 e2e/harness.py cleanup --run-dir "$RUN_DIR"`
    - 存在失败：`python3 e2e/harness.py cleanup --run-dir "$RUN_DIR" --keep-logs`
 
-## Run B：`terminal_hud` 终端 HUD 回归套件（4 条）
+## Run B：`terminal_hud` 终端 HUD 回归套件（5 条）
 
 > 与 Run A 使用**各自独立的 `RUN_DIR`**，避免主窗口状态与设置改动干扰后台零窗口断言。
+>
+> 直连 Ghostty（非 `tmux`）用例（`direct_ssh_remote_kinit` / `direct_ghostty_kinit`）不受 `TMUX_TMPDIR` 隔离；若正式版 `TermVault`（`io.termvault.app`）同时运行可能抢先弹出 HUD 并抢焦点，执行前需先临时 `launchctl bootout "gui/$(id -u)/io.termvault.app"` 暂停正式版，完成后立即 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.termvault.app.plist"` 恢复。
 
-1. 读取 `e2e/cases/catalog.json`，筛选 `suite == "terminal_hud"` 且 `tier == "cua_required"` 的用例：`kinit_tmux_autofill`、`ssh_tmux_autofill`、`plain_echo_blocked`、`kinit_hud_hides_background_main_window`。
+1. 读取 `e2e/cases/catalog.json`，筛选 `suite == "terminal_hud"` 且 `tier == "cua_required"` 的用例：`kinit_tmux_autofill`、`ssh_tmux_autofill`、`plain_echo_blocked`、`kinit_hud_hides_background_main_window`、`direct_ssh_remote_kinit`。
 2. 准备隔离沙盒并运行 L2 探针：
    ```bash
-   python3 e2e/harness.py prepare
-   python3 e2e/harness.py probe --run-dir "$RUN_DIR"
+   python3 -B e2e/harness.py prepare
+   python3 -B e2e/harness.py probe --run-dir "$RUN_DIR"
    ```
 3. 以后台模式启动隔离版 `TermVault E2E.app`：
    ```bash
-   python3 e2e/harness.py launch-app --run-dir "$RUN_DIR" --mode background
+   python3 -B e2e/harness.py launch-app --run-dir "$RUN_DIR" --mode background
    ```
 4. 按顺序执行每条用例：
    - 触发终端侧场景（默认 `--backend auto`）：
      ```bash
-     python3 e2e/harness.py trigger --run-dir "$RUN_DIR" --case "<case_id>" --backend auto
+     python3 -B e2e/harness.py trigger --run-dir "$RUN_DIR" --case "<case_id>" --backend auto
      ```
      - 若返回码为 `3`（输出 `TRIGGER_MODE=manual` 与原因），**立即停止并如实上报**需要人工授予 Ghostty Automation 权限或人工在 Ghostty 执行输出的单行命令。
    - **正向弹窗用例**（`cua.expect_popup == true`）：
      - 每次 `trigger` 返回 `PROMPT_READY=true` 后，重新调用 `let app = await cua.getApp('io.termvault.app.e2e')` 获取最新 Quick Access 面板句柄（避免复用已关闭面板的旧句柄导致 `-10005: timeoutReached`）。
-     - 若 `cua.expect_only_hud_window == true`（如 `kinit_hud_hides_background_main_window`），按回车前额外运行 `python3 e2e/harness.py inspect-windows --run-dir "$RUN_DIR"` 确认 `main_window_count == 0` 且 `hud_window_count == 1`。
-     - 核对横幅包含 `cua.expect_banner_contains`（`"检测到无回显密码框"`）且首位高亮条目为 `cua.expect_top_entry`（`"kinit"` 或 `"ecs"`）。
+     - 若 `cua.expect_only_hud_window == true`（如 `kinit_hud_hides_background_main_window`），按回车前额外运行 `python3 -B e2e/harness.py inspect-windows --run-dir "$RUN_DIR"` 确认 `main_window_count == 0` 且 `hud_window_count == 1`。
+     - 核对横幅：若用例含 `cua.expect_banner_contains`，确认包含该文本；若含 `cua.expect_banner_contains_any`（如 `direct_ssh_remote_kinit` 兼容 `direct-ax` 的 `"检测到无回显密码框"` 与 `direct-title` 的 `"远端会话 Raw 模式"`），确认命中其中至少一项；并确认首位高亮条目为 `cua.expect_top_entry`（`"kinit"` 或 `"ecs"`）。
+     - **TCC 授权拦截处理（`direct_ssh_remote_kinit`）**：若隔离版 `io.termvault.app.e2e` 未获 Accessibility 与 Ghostty Automation 授权导致无弹窗或出现系统授权弹窗，立即停止并上报 `BLOCKED`（附脱敏 `axTrusted` 启动日志与具体原因），**严禁**死循环重试或自行授予系统权限。
      - 确认一致后发送一次 `Return` 键。
    - **负向防误输用例**（`cua.expect_popup == false`，如 `plain_echo_blocked`）：
      - `TermVault E2E` 在 `--background` 且未弹窗时处于零窗口状态；**不要**对其调用 `app.getAXState()` 或 `app.getScreenshot()`（否则触发 `-10005: timeoutReached`）。

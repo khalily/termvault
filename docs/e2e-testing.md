@@ -7,8 +7,8 @@
 | 层级 | 命令 / 入口 | 依赖 | 作用 |
 | --- | --- | --- | --- |
 | **L1 单元门禁** | `make check` | Go / Swift / shell | CI 必跑。覆盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`（含 `tv-e2e-fixture`）与 `swift test`（含 `TTYInspector` UTF-8 回归、隔离环境变量与 `UIHelpersTests`）。 |
-| **L2 无头回环集成** | `make test-e2e-headless` | macOS Heimdal `kdc`/`kadmin`、Go、Python 3 | 零 GUI、零 TCC。自动在临时目录生成合成 KDBX 4.0（含 `kinit`、`ecs`、TOTP 条目 `bastion-totp`、Ed25519 SSH 密钥 `deploy-ed25519` 与回收站条目 `archived-host`）、启动动态端口回环 KDC 与 Go SSH Server、通过 PTY 验证真实 `kinit` / `ssh` 密码认证，并用 `vaultcore` JSON-RPC 校验解锁、注入计划、TOTP 生成、SSH 公钥与回收站隔离。 |
-| **L3 桌面真机 E2E** | [`e2e/CODEX_TEST_PROMPT.md`](../e2e/CODEX_TEST_PROMPT.md) + `e2e/harness.py` | 解锁状态的 macOS 会话、Ghostty 1.4、`tmux`、T3 Code 委托 Codex（`cua_repl`） | 双套件隔离执行：**`app_window`（12 条 `cua_window` 用例）** 覆盖主窗口全部功能与子弹窗；**`terminal_hud`（4 条 `cua_required` + 1 条 `cua_optional` 用例）** 覆盖后台密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出与防明文误输。 |
+| **L2 无头回环集成** | `make test-e2e-headless` | macOS Heimdal `kdc`/`kadmin`、Go、Python 3 | 零 GUI、零 TCC。自动在临时目录生成合成 KDBX 4.0（含 `kinit`、`ecs`、TOTP 条目 `bastion-totp`、Ed25519 SSH 密钥 `deploy-ed25519` 与回收站条目 `archived-host`）、启动动态端口回环 KDC 与 Go SSH Server、通过 PTY 验证真实 `kinit` / `ssh` / `direct_ssh_remote_kinit` 密码认证，并用 `vaultcore` JSON-RPC 校验解锁、注入计划、TOTP 生成、SSH 公钥与回收站隔离。 |
+| **L3 桌面真机 E2E** | [`e2e/CODEX_TEST_PROMPT.md`](../e2e/CODEX_TEST_PROMPT.md) + `e2e/harness.py` | 解锁状态的 macOS 会话、Ghostty 1.4、`tmux`、T3 Code 委托 Codex（`cua_repl`） | 双套件隔离执行：**`app_window`（12 条 `cua_window` 用例）** 覆盖主窗口全部功能与子弹窗；**`terminal_hud`（5 条 `cua_required` + 1 条 `cua_optional` 用例）** 覆盖后台密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出、防明文误输以及直连 SSH 远端 `kinit` 提示识别。 |
 
 ## 6 层安全隔离机制
 
@@ -45,13 +45,17 @@ make check
 # L2 无头回环集成测试
 make test-e2e-headless
 
+# L3 预检与改动套件智能路由
+make e2e-preflight
+make e2e-select-suite
+
 # 检查 macOS 会话是否解锁（退出码 4 表示锁屏）
-python3 e2e/harness.py check-screen
+python3 -B e2e/harness.py check-screen
 
 # 单独准备、以主窗口模式启动与清理 L3 沙盒
 make e2e-prepare
-python3 e2e/harness.py launch-app --run-dir /tmp/tv-e2e.XXXXXX --mode window
-python3 e2e/harness.py stage-clipboard --run-dir /tmp/tv-e2e.XXXXXX --kind master
+python3 -B e2e/harness.py launch-app --run-dir /tmp/tv-e2e.XXXXXX --mode window
+python3 -B e2e/harness.py stage-clipboard --run-dir /tmp/tv-e2e.XXXXXX --kind master
 make e2e-cleanup RUN_DIR=/tmp/tv-e2e.XXXXXX
 ```
 
@@ -60,3 +64,4 @@ make e2e-cleanup RUN_DIR=/tmp/tv-e2e.XXXXXX
 - **Codex `cua.getApp()` 返回 `-10005: cgWindowNotFound`**：先运行 `python3 e2e/harness.py check-screen`。若返回 `SCREEN_LOCKED=true`（退出码 `4`），说明 macOS 屏幕已锁定（`com.apple.loginwindow` 遮蔽窗口捕获）；解锁屏幕后重试即可。
 - **Ghostty AppleScript 返回权限错误（`-1743`）**：`harness.py trigger --backend auto` 会输出 `TRIGGER_MODE=manual` 与单行命令并返回退出码 `3`。可在系统设置 → 隐私与安全性 → 自动化 中允许控制 Ghostty 后重跑。
 - **需要排查失败日志**：使用 `python3 e2e/harness.py cleanup --run-dir "$RUN_DIR" --keep-logs` 停止全部进程并删除 `.kdbx` / 密钥缓存 / `Backups` / 测试 App，仅保留脱敏日志与 `results/*.json`。
+- **直连 Ghostty（非 `tmux`）用例被正式版抢焦点**：`direct_ssh_remote_kinit` / `direct_ghostty_kinit` 不受 `TMUX_TMPDIR` 隔离，若正式版 `io.termvault.app` 同时在跑可能抢先弹出 HUD 并拦截回车；执行前可先临时 `launchctl bootout "gui/$(id -u)/io.termvault.app"` 暂停正式版，完成后立即 `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.termvault.app.plist"` 恢复。
