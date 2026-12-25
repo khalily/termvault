@@ -40,4 +40,23 @@ final class GhosttyEscapingTests: XCTestCase {
         XCTAssertTrue(script.contains("focus targetTerm"))
         XCTAssertTrue(script.contains("activate"))
     }
+
+    func testGhosttyFocusedTerminalOutputParsing() {
+        let raw = "TERM-UUID-1\u{001F}/dev/ttys024\u{001F}57260\u{001F}dev: kinit\tEXAMPLE.COM"
+        let parsed = GhosttyBridge.parseFocusedTerminalOutput(raw)
+        XCTAssertEqual(
+            parsed,
+            FocusedGhosttyTerminal(
+                id: "TERM-UUID-1",
+                tty: "/dev/ttys024",
+                pid: 57260,
+                title: "dev: kinit\tEXAMPLE.COM"
+            )
+        )
+
+        XCTAssertNil(GhosttyBridge.parseFocusedTerminalOutput(""))
+        XCTAssertNil(GhosttyBridge.parseFocusedTerminalOutput("only-two\u{001F}fields"))
+        XCTAssertNil(GhosttyBridge.parseFocusedTerminalOutput("\u{001F}/dev/ttys024\u{001F}100\u{001F}kinit"))
+        XCTAssertNil(GhosttyBridge.parseFocusedTerminalOutput("id-1\u{001F}\u{001F}100\u{001F}kinit"))
+    }
 }

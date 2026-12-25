@@ -80,7 +80,7 @@ public final class TerminalPromptWatcher {
         inFlight = true
 
         queue.async { [weak self] in
-            let snap = TTYInspector.findActivePromptInFrontmostApp(
+            let outcome = TTYInspector.scanActivePromptInFrontmostApp(
                 frontAppPID: pid,
                 frontAppBundleID: bid,
                 frontAppName: name,
@@ -89,6 +89,36 @@ public final class TerminalPromptWatcher {
             Task { @MainActor in
                 guard let self else { return }
                 self.inFlight = false
+                let snap: DetectedTerminalSnapshot?
+                switch outcome {
+                case let .detected(detected):
+                    snap = detected
+                case let .detectedAXNeedsFocusResolution(candidates, matchedLine):
+                    let focused = (bid == GhosttyBridge.bundleIdentifier)
+                        ? GhosttyBridge.focusedTerminalIfAuthorized()
+                        : nil
+                    snap = TTYInspector.resolveDetectedAXRemotePrompt(
+                        candidates: candidates,
+                        matchedLine: matchedLine,
+                        focusedGhostty: focused,
+                        frontAppPID: pid,
+                        frontAppBundleID: bid,
+                        frontAppName: name
+                    )
+                case let .needsFocusedTerminalFallback(candidates):
+                    let focused = (bid == GhosttyBridge.bundleIdentifier)
+                        ? GhosttyBridge.focusedTerminalIfAuthorized()
+                        : nil
+                    snap = TTYInspector.evaluateDirectRemoteFallback(
+                        candidates: candidates,
+                        focusedGhostty: focused,
+                        frontAppPID: pid,
+                        frontAppBundleID: bid,
+                        frontAppName: name
+                    )
+                case .none:
+                    snap = nil
+                }
                 guard let snap else {
                     _ = self.gate.evaluate(promptKey: nil)
                     return

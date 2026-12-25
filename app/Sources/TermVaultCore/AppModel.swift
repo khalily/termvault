@@ -223,7 +223,7 @@ public final class AppModel: ObservableObject {
             }
         }
         promptWatcher.start()
-        TVLog.info("AppModel", "TermVault initialized vaultPath=\(vaultPath) touchID=\(bioStore.activeTier.rawValue) autoPop=\(autoPopOnPasswordPrompt)")
+        TVLog.info("AppModel", "TermVault initialized vaultPath=\(vaultPath) touchID=\(bioStore.activeTier.rawValue) autoPop=\(autoPopOnPasswordPrompt) axTrusted=\(TerminalAccessibilityReader.isTrusted())")
     }
 
     public func updateAutoPopOnPasswordPrompt(_ enabled: Bool) {
@@ -656,10 +656,14 @@ public final class AppModel: ObservableObject {
                 previousExternalAppPID = 0
             }
             if TTYInspector.isSupportedTerminal(bundleID: frontApp.bundleIdentifier, name: frontApp.localizedName) {
+                let focusedGhostty = (frontApp.bundleIdentifier == GhosttyBridge.bundleIdentifier)
+                    ? GhosttyBridge.focusedTerminalIfAuthorized()
+                    : nil
                 lastCapturedTerminal = TTYInspector.inspectFrontmostTerminalForHUD(
                     frontAppPID: frontApp.processIdentifier,
                     frontAppBundleID: frontApp.bundleIdentifier ?? "",
-                    frontAppName: frontApp.localizedName ?? "Terminal"
+                    frontAppName: frontApp.localizedName ?? "Terminal",
+                    focusedGhostty: focusedGhostty
                 )
             } else {
                 lastCapturedTerminal = nil
@@ -716,12 +720,17 @@ public final class AppModel: ObservableObject {
         quickAccessController?.focus()
     }
 
-    public func rankedEntriesForQuickAccess(query: String) -> [EntrySummary] {
+    public static func rankEntries(
+        _ entries: [EntrySummary],
+        query: String,
+        terminal: GhosttyTerminalInfo?
+    ) -> [EntrySummary] {
         let active = entries.filter { !$0.inRecycleBin }
         let contextText = [
-            lastCapturedTerminal?.name ?? "",
-            lastCapturedTerminal?.foregroundCommand ?? ""
+            terminal?.name ?? "",
+            terminal?.foregroundCommand ?? ""
         ].joined(separator: " ").lowercased()
+        let promptHintText = (terminal?.promptHint ?? "").lowercased()
 
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered: [EntrySummary]
@@ -737,24 +746,33 @@ public final class AppModel: ObservableObject {
         }
 
         return filtered.sorted { a, b in
-            let sa = contextScore(entry: a, context: contextText)
-            let sb = contextScore(entry: b, context: contextText)
+            let sa = contextScore(entry: a, context: contextText, promptHint: promptHintText)
+            let sb = contextScore(entry: b, context: contextText, promptHint: promptHintText)
             if sa != sb { return sa > sb }
             if a.favorite != b.favorite { return a.favorite }
             return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
         }
     }
 
-    private func contextScore(entry: EntrySummary, context: String) -> Int {
-        guard !context.isEmpty else { return 0 }
+    public func rankedEntriesForQuickAccess(query: String) -> [EntrySummary] {
+        Self.rankEntries(entries, query: query, terminal: lastCapturedTerminal)
+    }
+
+    private static func contextScore(entry: EntrySummary, context: String, promptHint: String) -> Int {
+        guard !context.isEmpty || !promptHint.isEmpty else { return 0 }
         var score = 0
         let tokens = [entry.title, entry.url] + entry.tagList
         for tok in tokens {
             let clean = tok.lowercased()
                 .replacingOccurrences(of: "ssh://", with: "")
+                .replacingOccurrences(of: "krb5://", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if clean.count >= 2 && context.contains(clean) {
+            guard clean.count >= 2 else { continue }
+            if !context.isEmpty && context.contains(clean) {
                 score += 10
+            }
+            if !promptHint.isEmpty && promptHint.contains(clean) {
+                score += 25
             }
         }
         if !entry.isSSHKey { score += 1 }

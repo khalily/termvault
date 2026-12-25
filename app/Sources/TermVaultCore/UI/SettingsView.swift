@@ -5,6 +5,7 @@ import SwiftUI
 public struct SettingsView: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var accessibilityTrusted: Bool = TerminalAccessibilityReader.isTrusted()
 
     public init(model: AppModel) {
         self.model = model
@@ -70,6 +71,26 @@ public struct SettingsView: View {
                         get: { model.autoPopOnPasswordPrompt },
                         set: { model.updateAutoPopOnPasswordPrompt($0) }
                     ))
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("远程终端内容识别（辅助功能）")
+                            Text("授权后可在非 tmux 的 SSH 会话中自动识别 kinit / sudo / OTP 等远程密码框")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(accessibilityTrusted ? "已授权" : "未授权")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(accessibilityTrusted ? .green : .orange)
+                        if !accessibilityTrusted {
+                            Button("前往授权") {
+                                TerminalAccessibilityReader.requestPermissionPrompt()
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                    }
                     Toggle("在 Dock 栏显示图标", isOn: Binding(
                         get: { model.showDockIcon },
                         set: { model.updateShowDockIcon($0) }
@@ -141,6 +162,12 @@ public struct SettingsView: View {
                     .buttonStyle(.borderedProminent)
             }
             .padding(12)
+        }
+        .onAppear {
+            accessibilityTrusted = TerminalAccessibilityReader.isTrusted()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            accessibilityTrusted = TerminalAccessibilityReader.isTrusted()
         }
     }
 }

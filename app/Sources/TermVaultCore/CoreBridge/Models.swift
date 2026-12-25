@@ -218,6 +218,7 @@ public struct GhosttyTerminalInfo: Equatable, Sendable {
     public let tmuxPaneID: String?
     public let appBundleID: String
     public let appPID: pid_t
+    public let promptHint: String?
 
     public init(
         id: String,
@@ -228,7 +229,8 @@ public struct GhosttyTerminalInfo: Equatable, Sendable {
         foregroundCommand: String,
         tmuxPaneID: String? = nil,
         appBundleID: String = "com.mitchellh.ghostty",
-        appPID: pid_t = 0
+        appPID: pid_t = 0,
+        promptHint: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -239,5 +241,6 @@ public struct GhosttyTerminalInfo: Equatable, Sendable {
         self.tmuxPaneID = tmuxPaneID
         self.appBundleID = appBundleID
         self.appPID = appPID
+        self.promptHint = promptHint
     }
 }

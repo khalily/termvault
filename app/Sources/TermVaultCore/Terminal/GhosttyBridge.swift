@@ -1,5 +1,20 @@
 import AppKit
+import CoreServices
 import Foundation
+
+public struct FocusedGhosttyTerminal: Equatable, Sendable {
+    public let id: String
+    public let tty: String
+    public let pid: Int32
+    public let title: String
+
+    public init(id: String, tty: String, pid: Int32, title: String) {
+        self.id = id
+        self.tty = tty
+        self.pid = pid
+        self.title = title
+    }
+}
 
 public enum GhosttyBridgeError: LocalizedError {
     case scriptCompileFailed(String)
@@ -68,6 +83,56 @@ public enum GhosttyBridge {
 
     public static func ghosttyPID() -> pid_t? {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.processIdentifier
+    }
+
+    @MainActor
+    private static var focusedTerminalScript: NSAppleScript? = {
+        let source = """
+        with timeout of 1 seconds
+            tell application "Ghostty"
+                set w to front window
+                set t to focused terminal of selected tab of w
+                return (id of t) & (character id 31) & (tty of t) & (character id 31) & (pid of t) & (character id 31) & (name of t)
+            end tell
+        end timeout
+        """
+        guard let script = NSAppleScript(source: source) else { return nil }
+        var errDict: NSDictionary?
+        return script.compileAndReturnError(&errDict) ? script : nil
+    }()
+
+    public static func hasAutomationPermissionWithoutPrompt() -> Bool {
+        guard isGhosttyRunning() else { return false }
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleIdentifier)
+        guard let aeDesc = target.aeDesc else { return false }
+        return AEDeterminePermissionToAutomateTarget(aeDesc, typeWildCard, typeWildCard, false) == noErr
+    }
+
+    public static func parseFocusedTerminalOutput(_ raw: String) -> FocusedGhosttyTerminal? {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+        let parts = trimmed.split(separator: "\u{001F}", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        let id = String(parts[0])
+        let tty = String(parts[1])
+        guard !id.isEmpty, !tty.isEmpty else { return nil }
+        let pid = Int32(parts[2].trimmingCharacters(in: .whitespaces)) ?? 0
+        let title = String(parts[3])
+        return FocusedGhosttyTerminal(id: id, tty: tty, pid: pid, title: title)
+    }
+
+    @MainActor
+    public static func focusedTerminalIfAuthorized() -> FocusedGhosttyTerminal? {
+        guard hasAutomationPermissionWithoutPrompt(),
+              let script = focusedTerminalScript else {
+            return nil
+        }
+        var errDict: NSDictionary?
+        let descriptor = script.executeAndReturnError(&errDict)
+        if errDict != nil {
+            return nil
+        }
+        guard let value = descriptor.stringValue else { return nil }
+        return parseFocusedTerminalOutput(value)
     }
 
     /// Looks up a Ghostty terminal ID matching the given TTY path (called only on explicit Enter injection).

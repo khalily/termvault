@@ -14,6 +14,7 @@ let package = Package(
             name: "TermVaultCore",
             path: "Sources/TermVaultCore",
             linkerSettings: [
+                .linkedFramework("ApplicationServices"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("Security"),
