@@ -15,9 +15,15 @@
 
 1. **分支隔离**：确认当前位于基于最新 `main` 切出的短期分支 `<type>/<short-slug>`（如 `feat/ssh-confirm-timeout`、`fix/kdbx-merge-history`）；禁止直接向 `main` 提交或推送。
 2. **TDD 实现与变更记录**：核心逻辑改动遵循 Red → Green → Refactor；用户可见的新增、变更、修复或安全更新同步追加到 [`CHANGELOG.md`](CHANGELOG.md) 的 `[Unreleased]` 小节。
-3. **统一门禁（完成判据）**：运行 `make check` 全部通过（涵盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race` 与 `swift test`）；若修改构建脚本、`app/Resources/Info.plist` 或发布流程，额外运行 `TERMVAULT_SIGN_IDENTITY=- make build` 并确认签名校验通过。
-4. **规范提交**：使用 Conventional Commits 1.0.0（`<type>(<scope>): <imperative summary>`，首行 ≤ 72 字符且结尾不加句号）；如需本地钩子强制拦截，可由维护者显式执行 `make setup-hooks`。
-5. **PR 交付**：按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 撰写 PR（含变更摘要、验证证据、合并风险与安全自检），关联 Issue（`Closes #N` / `Refs #N`），待 `PR Title` 与 `Check & Build (macOS)` CI 全绿并完成人工 Review 后 **Squash and merge**。
+3. **统一门禁与当轮 L3 路由**：运行 `make check`（涵盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`、`swift test` 与 `test-e2e-unit`），涉及核心或 E2E 同步跑 `make test-e2e-headless`；修改构建脚本、`app/Resources/Info.plist` 或发布流程时额外跑 `TERMVAULT_SIGN_IDENTITY=- make build` 校验签名。随后自动运行 `make e2e-select-suite`：若为 `none`，或本线程已针对当前相同的相关改动快照（含未提交的 UI/终端/共享代码/harness/fixture 变更）通过对应套件（或 `all`），直接放行；否则先跑 `make e2e-preflight` 检测锁屏，再调用 `ask_question` 弹 2 选 1 卡片（注明命中套件、预计耗时与锁屏状态；锁屏时提醒先解锁；卡片不可用时在对话中列出相同两项并等待明确回复）：`先跑 Codex L3（推荐）`（按 [`.agents/skills/tv-e2e/SKILL.md`](.agents/skills/tv-e2e/SKILL.md) 执行，完成后停在特性分支待确认）/ `跳过 L3`。
+4. **规范提交与合并前门禁**：使用 Conventional Commits 1.0.0（`<type>(<scope>): <imperative summary>`，首行 ≤ 72 字符且结尾不加句号）；本地钩子通过 `make setup-hooks`（或 `./scripts/worktree-setup.sh`）激活。合并前检查：① diff > 200 行或触及安全/权限/密码库核心时，先委派 1 次独立 `delegate_task(role="review")` 审 diff 并修复有效问题；② 重新核对当前相关改动快照（含未提交变更）是否已通过 `select-suite` 对应 L3，若未验且 `!= none`，先查锁屏再弹 2 选 1 卡片（或对话列出相同两项等待回复）：`先跑 Codex L3 后合并（推荐）` / `跳过 L3 直接合并`，已验过则直接放行。
+5. **交付与安装同步**：无 Git Remote 时确认主干干净在 `main` 后执行 `--ff-only` 合并并删已合并短期分支；配置 `origin` 后按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 提 PR（含变更摘要、验证证据、合并风险与安全自检，关联 `Closes #N` / `Refs #N`），待 `PR Title` 与 `Check & Build (macOS)` CI 全绿并完成人工 Review 后 **Squash and merge**。合并改动常驻 App 行为后，提醒或按需运行 `make install` 并用 `make diag-runtime` 核验。
+
+## macOS 运行时排障与权限边界
+
+- **排障入口**：首选只读脱敏命令 `make diag-runtime`（固定日志 `~/Library/Logs/TermVault.err.log`，`os.Logger` subsystem 为 `io.termvault.app`）；复杂或跨环境故障走 `/diagnosing-bugs`。
+- **隐性环境约束**：LaunchAgent 精简环境无 UTF-8 locale，调 `tmux` 必加 `-u`；测试与隔离目录必用 `TERMVAULT_DATA_DIR`（`NSHomeDirectory()` 忽略 `$HOME`）；重装 `/Applications/TermVault.app` 后核对 TCC 权限状态。
+- **权限变更前对齐**：新增 TCC 权限（Accessibility / Automation）、调整 Keychain/Touch ID 策略或改动注入安全边界前，先给出方案与权衡待确认，并同步更新 [`SECURITY.md`](SECURITY.md)。
 
 ## 按需参考文档
 
@@ -26,4 +32,4 @@
 - 涉及分支策略、Commit `scope`、编码细节或撰写 PR → 阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md) 与 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md)
 - 涉及密码库安全边界、漏洞上报、Keychain 或权限模型 → 阅读 [`SECURITY.md`](SECURITY.md)
 - 涉及版本升级、更新变更日志、打 Tag 发版或配置 GitHub 分支保护 → 阅读 [`docs/RELEASE.md`](docs/RELEASE.md) 与 [`CHANGELOG.md`](CHANGELOG.md)
-- 涉及桌面端到端（E2E / Computer Use）测试或新增回归场景 → 阅读 [`docs/e2e-testing.md`](docs/e2e-testing.md) 与 [`e2e/CODEX_TEST_PROMPT.md`](e2e/CODEX_TEST_PROMPT.md)
+- 涉及桌面端到端（E2E / Computer Use）测试或新增回归场景 → 阅读 [`.agents/skills/tv-e2e/SKILL.md`](.agents/skills/tv-e2e/SKILL.md)、[`docs/e2e-testing.md`](docs/e2e-testing.md) 与 [`e2e/CODEX_TEST_PROMPT.md`](e2e/CODEX_TEST_PROMPT.md)

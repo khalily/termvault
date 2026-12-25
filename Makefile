@@ -4,7 +4,7 @@ CORE_DIR := $(ROOT_DIR)/core
 APP_DIR := $(ROOT_DIR)/app
 BUILD_DIR := $(ROOT_DIR)/build
 
-.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-headless e2e-prepare e2e-cleanup fmt lint check setup-hooks install clean
+.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-unit test-e2e-headless e2e-preflight e2e-select-suite e2e-prepare e2e-cleanup diag-runtime fmt lint check setup-hooks install clean
 
 all: build
 
@@ -30,7 +30,7 @@ lint:
 	bash "$(ROOT_DIR)/scripts/check-hygiene.sh"
 	cd "$(CORE_DIR)" && go vet ./...
 
-test: test-core test-app
+test: test-core test-app test-e2e-unit
 
 test-core:
 	cd "$(CORE_DIR)" && go test -race -v ./...
@@ -38,15 +38,27 @@ test-core:
 test-app:
 	cd "$(APP_DIR)" && swift test
 
+test-e2e-unit:
+	python3 -B -m unittest discover -s "$(ROOT_DIR)/e2e" -p "test_*.py" -v
+
 test-e2e-headless:
-	python3 "$(ROOT_DIR)/e2e/harness.py" headless
+	python3 -B "$(ROOT_DIR)/e2e/harness.py" headless
+
+e2e-preflight:
+	python3 -B "$(ROOT_DIR)/e2e/harness.py" preflight
+
+e2e-select-suite:
+	python3 -B "$(ROOT_DIR)/e2e/harness.py" select-suite
 
 e2e-prepare:
-	python3 "$(ROOT_DIR)/e2e/harness.py" prepare
+	python3 -B "$(ROOT_DIR)/e2e/harness.py" prepare
 
 e2e-cleanup:
 	@test -n "$(RUN_DIR)" || (echo "用法: make e2e-cleanup RUN_DIR=/path/to/termvault-e2e.XXXXXX" >&2; exit 2)
-	python3 "$(ROOT_DIR)/e2e/harness.py" cleanup --run-dir "$(RUN_DIR)"
+	python3 -B "$(ROOT_DIR)/e2e/harness.py" cleanup --run-dir "$(RUN_DIR)"
+
+diag-runtime:
+	bash "$(ROOT_DIR)/scripts/diag-runtime.sh"
 
 check: lint test
 

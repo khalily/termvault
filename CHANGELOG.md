@@ -14,6 +14,8 @@
 - 新增 6 层隔离式 E2E 测试体系：Go 合成夹具 CLI（`core/cmd/tv-e2e-fixture`，支持 TOTP、SSH 密钥、回收站、临时密钥生成与 SSH Agent 验签）、无头与桌面编排器（`e2e/harness.py`、`e2e/vaultcore_wrapper.py`、`e2e/cases/catalog.json`）、Codex Computer Use 执行协议（`e2e/CODEX_TEST_PROMPT.md`）及测试指南（`docs/e2e-testing.md`），并在 `Makefile` 新增 `build-e2e-fixture`、`test-e2e-headless`、`e2e-prepare`、`e2e-cleanup` 目标。
 - 新增 12 条主应用窗口声明式 E2E 用例（`suite: "app_window"`，`tier: "cua_window"`），覆盖侧栏导航与搜索、密码详情/显隐重置/隐匿复制、新建与编辑（含历史版本）、删除与恢复、SSH 密钥生成与导入编辑、工具栏 Quick Access HUD、设置与快照备份、SSH Agent 授权拒绝/允许、冲突副本无损合并及锁库解锁；`harness.py` 新增 `launch-app --mode window --locked --preserve-defaults`、`check-screen`、`inspect-windows`、`stage-clipboard`，并新增 `kinit_hud_hides_background_main_window` 回归用例。
 - 加固 `e2e/vaultcore_wrapper.py` 沙盒白名单至 `vault.reload` 与 `vault.backup`，并在 `harness.py cleanup` 中防御性清理隔离 Keychain 项与残留秘钥剪贴板。
+- 新增 E2E 秒级预检、智能套件路由与单元测试（`e2e/harness.py` `preflight` / `select-suite`、`e2e/test_harness_utils.py` 与 `Makefile` `e2e-preflight` / `e2e-select-suite` / `test-e2e-unit`），统一改用 `python3 -B` 消除 `__pycache__`。
+- 新增脱敏运行时诊断脚本（`scripts/diag-runtime.sh` / `make diag-runtime`）、Worktree 初始化脚本（`scripts/worktree-setup.sh`）与项目级 Skill（`.agents/skills/tv-e2e/SKILL.md`），并在 `AGENTS.md` / `SECURITY.md` 补全 macOS 运行时排障铁律、可选 Accessibility 只读边界及当轮/合并前 L3 自动路由门禁。
 
 ### 修复
 

@@ -1,0 +1,550 @@
+"""Unit tests for E2E harness helpers, suite routing, inline Swift syntax, and catalog schema."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+E2E_DIR = Path(__file__).resolve().parent
+CATALOG_PATH = E2E_DIR / "cases" / "catalog.json"
+SWIFTC_BIN = Path("/usr/bin/swiftc")
+
+if str(E2E_DIR) not in sys.path:
+    sys.path.insert(0, str(E2E_DIR))
+
+import harness  # noqa: E402
+
+
+class TestSelectE2ESuite(unittest.TestCase):
+    def test_none_suite_cases(self) -> None:
+        cases = [
+            [],
+            ["README.md"],
+            ["AGENTS.md"],
+            ["CHANGELOG.md"],
+            ["docs/e2e-testing.md"],
+            ["e2e/CODEX_TEST_PROMPT.md"],
+            [".agents/skills/tv-e2e/SKILL.md"],
+            ["core/internal/kdbx/store.go"],
+            ["core/cmd/tv/main.go"],
+            ["core/cmd/vaultcore/main.go"],
+            ["core/cmd/tv-e2e-fixture/main_test.go"],
+            ["app/Tests/TermVaultAppTests/TTYInspectorTests.swift"],
+            ["scripts/diag-runtime.sh"],
+            ["scripts/worktree-setup.sh"],
+            ["Makefile"],
+            ["", "   "],
+        ]
+        for files in cases:
+            with self.subTest(files=files):
+                result = harness.select_e2e_suite(files)
+                self.assertEqual(result["suite"], "none")
+                self.assertEqual(result["estimated_minutes"], 0)
+                self.assertEqual(result["matched_files"], [])
+
+    def test_terminal_hud_suite_cases(self) -> None:
+        files_list = [
+            "app/Sources/TermVaultCore/Terminal/TTYInspector.swift",
+            "app/Sources/TermVaultCore/UI/QuickAccessPanel.swift",
+            "app/Sources/TermVaultCore/UI/QuickAccessView.swift",
+            "scripts/install.sh",
+            "scripts/package-app.sh",
+        ]
+        for path in files_list:
+            with self.subTest(path=path):
+                result = harness.select_e2e_suite([path])
+                self.assertEqual(result["suite"], "terminal_hud")
+                self.assertEqual(result["estimated_minutes"], 4)
+                self.assertEqual(result["matched_files"], [path])
+
+    def test_app_window_suite_cases(self) -> None:
+        files_list = [
+            "app/Sources/TermVaultApp/TermVaultApp.swift",
+            "app/Sources/TermVaultCore/UI/MainVaultView.swift",
+            "app/Sources/TermVaultCore/UI/SettingsView.swift",
+            "app/Sources/TermVaultCore/UI/EntryEditorView.swift",
+            "app/Sources/TermVaultCore/UI/SSHAuthSheet.swift",
+            "app/Sources/TermVaultCore/UI/UnlockView.swift",
+            "app/Sources/TermVaultCore/Sync/ICloudVaultCoordinator.swift",
+            "app/Sources/TermVaultCore/Security/BiometricKeyStore.swift",
+            "app/Resources/Info.plist",
+        ]
+        for path in files_list:
+            with self.subTest(path=path):
+                result = harness.select_e2e_suite([path])
+                self.assertEqual(result["suite"], "app_window")
+                self.assertEqual(result["estimated_minutes"], 15)
+                self.assertEqual(result["matched_files"], [path])
+
+    def test_combined_terminal_and_window_upgrades_to_all(self) -> None:
+        result = harness.select_e2e_suite(
+            [
+                "app/Sources/TermVaultCore/Terminal/TTYInspector.swift",
+                "app/Sources/TermVaultCore/UI/MainVaultView.swift",
+            ]
+        )
+        self.assertEqual(result["suite"], "all")
+        self.assertEqual(result["estimated_minutes"], 20)
+        self.assertEqual(len(result["matched_files"]), 2)
+
+    def test_direct_all_suite_cases(self) -> None:
+        files_list = [
+            "e2e/harness.py",
+            "e2e/cases/catalog.json",
+            "core/cmd/tv-e2e-fixture/main.go",
+            "app/Sources/TermVaultCore/AppModel.swift",
+            "app/Sources/TermVaultCore/CoreBridge/Identifiers.swift",
+            "app/Package.swift",
+        ]
+        for path in files_list:
+            with self.subTest(path=path):
+                result = harness.select_e2e_suite([path])
+                self.assertEqual(result["suite"], "all")
+                self.assertEqual(result["estimated_minutes"], 20)
+                self.assertEqual(result["matched_files"], [path])
+
+    def test_path_normalization(self) -> None:
+        result = harness.select_e2e_suite(
+            [
+                "",
+                "  ./app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift  ",
+                r".\docs\e2e-testing.md",
+            ]
+        )
+        self.assertEqual(result["suite"], "terminal_hud")
+        self.assertEqual(result["estimated_minutes"], 4)
+        self.assertEqual(
+            result["matched_files"],
+            ["app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift"],
+        )
+
+
+class TestInlineSwiftSources(unittest.TestCase):
+    EXPECTED_KEYS = {
+        "check_screen",
+        "write_clipboard_true",
+        "write_clipboard_false",
+        "read_clipboard",
+        "clear_clipboard",
+        "activate_app",
+        "count_visible_app_windows",
+        "inspect_onscreen_windows",
+        "has_visible_app_window",
+        "frontmost_bundle_id",
+    }
+
+    def test_all_expected_keys_and_syntax_parse(self) -> None:
+        sources = harness.all_inline_swift_sources()
+        self.assertEqual(set(sources.keys()), self.EXPECTED_KEYS)
+        for name, src in sources.items():
+            self.assertIsInstance(src, str)
+            self.assertTrue(src.strip(), f"empty swift snippet: {name}")
+
+        if not SWIFTC_BIN.is_file():
+            self.skipTest("/usr/bin/swiftc not available")
+
+        for name, src in sources.items():
+            with self.subTest(snippet=name):
+                res = subprocess.run(
+                    [str(SWIFTC_BIN), "-parse", "-"],
+                    input=src,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    res.returncode,
+                    0,
+                    f"swiftc -parse failed for {name}: {res.stderr.strip()}",
+                )
+
+
+class TestCatalogSchema(unittest.TestCase):
+    def test_catalog_structure_and_unique_ids(self) -> None:
+        catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(catalog.get("version"), 2)
+        cases = catalog.get("cases")
+        self.assertIsInstance(cases, list)
+        self.assertTrue(cases, "catalog cases must not be empty")
+
+        valid_suites = {"terminal_hud", "app_window"}
+        valid_tiers = {"cua_required", "cua_optional", "cua_window"}
+        seen_ids: set[str] = set()
+
+        for case in cases:
+            cid = case.get("id")
+            self.assertIsInstance(cid, str)
+            self.assertTrue(cid.strip())
+            self.assertNotIn(cid, seen_ids, f"duplicate case id: {cid}")
+            seen_ids.add(cid)
+
+            self.assertIn(case.get("suite"), valid_suites, f"invalid suite for {cid}")
+            self.assertIn(case.get("tier"), valid_tiers, f"invalid tier for {cid}")
+            self.assertTrue(str(case.get("title", "")).strip(), f"empty title for {cid}")
+            self.assertTrue(str(case.get("trigger", "")).strip(), f"empty trigger for {cid}")
+            self.assertIsInstance(case.get("cua"), dict, f"invalid cua dict for {cid}")
+            self.assertIsInstance(case.get("verify"), dict, f"invalid verify dict for {cid}")
+
+
+class TestReviewHardening(unittest.TestCase):
+    def test_parse_git_name_status_z_handles_renames_spaces_and_unicode(self) -> None:
+        raw = (
+            b"R100\x00app/Sources/TermVaultCore/Terminal/Old Name.swift\x00"
+            b"docs/New \xe4\xb8\xad\xe6\x96\x87.md\x00"
+            b"M\x00e2e/harness.py\x00"
+        )
+        paths = harness._parse_git_name_status_z(raw)
+        self.assertEqual(
+            paths,
+            [
+                "app/Sources/TermVaultCore/Terminal/Old Name.swift",
+                "docs/New 中文.md",
+                "e2e/harness.py",
+            ],
+        )
+        routed = harness.select_e2e_suite(paths)
+        self.assertEqual(routed["suite"], "all")
+        self.assertIn("app/Sources/TermVaultCore/Terminal/Old Name.swift", routed["matched_files"])
+
+    def test_collect_changed_files_errors_on_missing_base_ref(self) -> None:
+        with self.assertRaises(RuntimeError):
+            harness.collect_changed_files(base_ref="definitely-nonexistent-ref-xyz")
+
+    def test_validate_catalog_rejects_malformed_cases(self) -> None:
+        for bad in (None, [], {"cases": []}, {"cases": [None]}, {"cases": [{"id": ""}]}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    harness.validate_catalog(bad)
+
+    def test_preflight_returns_error_on_malformed_catalog_and_ps_failure(self) -> None:
+        args = argparse.Namespace(clean_orphans=False)
+        buf = io.StringIO()
+        with (
+            mock.patch.object(harness, "load_catalog", return_value={"cases": [None]}),
+            mock.patch.object(harness, "_is_screen_locked", return_value=False),
+            mock.patch.object(harness, "_has_visible_app_window", return_value=False),
+            mock.patch.object(harness, "_frontmost_bundle_id", return_value=""),
+            mock.patch.object(harness, "_classify_sandboxes", side_effect=RuntimeError("ps failed")),
+            redirect_stdout(buf),
+        ):
+            rc = harness.cmd_preflight(args)
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("PREFLIGHT_CATALOG=error", out)
+        self.assertIn("ORPHAN_PROBE=error", out)
+        self.assertIn("PREFLIGHT_OK=false", out)
+
+    def test_find_orphan_sandboxes_skips_symlinks_and_locked_dirs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-test-tmp.") as td:
+            tmp_root = Path(td)
+            real_target = tmp_root / "do-not-delete"
+            real_target.mkdir()
+            symlink_dir = tmp_root / "tv-e2e.symlink"
+            symlink_dir.symlink_to(real_target)
+
+            active_dir = tmp_root / "tv-e2e.active"
+            active_dir.mkdir()
+            lock_fd = os.open(str(active_dir / ".run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            orphan_dir = tmp_root / "tv-e2e.orphan"
+            orphan_dir.mkdir()
+
+            my_uid = os.getuid()
+            fake_ps = mock.Mock(
+                returncode=0,
+                stdout=(
+                    f"111 {my_uid} /tmp/tv-e2e.active/TermVault E2E.app/Contents/MacOS/TermVault\n"
+                    f"222 {my_uid} /tmp/tv-e2e.orphan/TermVault E2E.app/Contents/MacOS/TermVault\n"
+                    f"333 {my_uid + 1} /tmp/tv-e2e.other/TermVault E2E.app/Contents/MacOS/TermVault\n"
+                ),
+                stderr="",
+            )
+            try:
+                with mock.patch.object(harness.subprocess, "run", return_value=fake_ps):
+                    dirs, pids = harness._find_orphan_sandboxes(tmp_root=tmp_root)
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+
+            self.assertEqual(dirs, [orphan_dir])
+            self.assertEqual(pids, [222])
+
+    def test_classify_sandboxes_distinguishes_retained_active_and_orphan(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-classify.") as td:
+            tmp_root = Path(td)
+            retained_dir = tmp_root / "tv-e2e.retained"
+            retained_dir.mkdir()
+            (retained_dir / ".keep-logs").write_text("retained\n", encoding="utf-8")
+
+            active_dir = tmp_root / "tv-e2e.active-l3"
+            active_dir.mkdir()
+            active_manifest = {
+                "run_dir": str(active_dir.resolve()),
+                "kdc_pid": 444,
+                "app_pid": 555,
+            }
+            harness.save_manifest(active_dir, active_manifest)
+
+            orphan_dir = tmp_root / "tv-e2e.orphan"
+            orphan_dir.mkdir()
+
+            my_uid = os.getuid()
+            fake_ps_all = mock.Mock(
+                returncode=0,
+                stdout=(
+                    f"555 {my_uid} /tmp/tv-e2e.active-l3/TermVault E2E.app/Contents/MacOS/TermVault\n"
+                    f"666 {my_uid} /tmp/tv-e2e.orphan/TermVault E2E.app/Contents/MacOS/TermVault\n"
+                ),
+                stderr="",
+            )
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd == ["/bin/ps", "-axo", "pid=,uid=,comm="]:
+                    return fake_ps_all
+                if cmd == ["/bin/ps", "-p", "444", "-o", "uid=,comm="]:
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=f"{my_uid} {harness.KDC_BIN}\n",
+                        stderr="",
+                    )
+                if cmd == ["/bin/ps", "-p", "444", "-o", "args="]:
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=f"{harness.KDC_BIN} -c {active_dir.resolve()}/krb5.conf --no-sandbox\n",
+                        stderr="",
+                    )
+                if cmd[:2] == ["/bin/ps", "-p"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="")
+                return fake_ps_all
+
+            with mock.patch.object(harness.subprocess, "run", side_effect=fake_run):
+                state = harness._classify_sandboxes(tmp_root=tmp_root, stale_seconds=1800.0)
+                harness._cleanup_orphan_sandbox(active_dir, tmp_root=tmp_root, stale_seconds=1800.0)
+                harness._cleanup_orphan_sandbox(retained_dir, tmp_root=tmp_root, stale_seconds=1800.0)
+
+            self.assertEqual(state["active_dirs"], [active_dir])
+            self.assertEqual(state["retained_dirs"], [retained_dir])
+            self.assertEqual(state["orphan_dirs"], [orphan_dir])
+            self.assertEqual(state["orphan_pids"], [666])
+            self.assertTrue(active_dir.exists())
+            self.assertTrue(retained_dir.exists())
+
+    def test_classify_sandboxes_treats_locked_unmanifested_prepare_dir_as_active(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-prep-lock.") as td:
+            tmp_root = Path(td)
+            prep_dir = tmp_root / "tv-e2e.preparing"
+            prep_dir.mkdir()
+            lock_fd = os.open(str(prep_dir / ".run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fake_ps_all = mock.Mock(returncode=0, stdout="", stderr="")
+            try:
+                with mock.patch.object(harness.subprocess, "run", return_value=fake_ps_all):
+                    state = harness._classify_sandboxes(tmp_root=tmp_root, stale_seconds=1800.0)
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            self.assertEqual(state["active_dirs"], [prep_dir])
+            self.assertEqual(state["orphan_dirs"], [])
+
+    def test_process_belongs_to_sandbox_rejects_editor_and_unrelated_generic_pids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-bind.") as td:
+            run_dir = Path(td) / "tv-e2e.run1"
+            run_dir.mkdir()
+            other_dir = Path(td) / "tv-e2e.other"
+            my_uid = os.getuid()
+
+            def make_ps_mock(comm: str, proc_args: str):
+                def _fake_run(cmd, *args, **kwargs):
+                    if cmd[-1] == "uid=,comm=":
+                        return mock.Mock(returncode=0, stdout=f"{my_uid} {comm}\n", stderr="")
+                    if cmd[-1] == "args=":
+                        return mock.Mock(returncode=0, stdout=f"{proc_args}\n", stderr="")
+                    return mock.Mock(returncode=1, stdout="", stderr="")
+
+                return _fake_run
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock("/usr/bin/vim", f"/usr/bin/vim {run_dir.resolve()}/kdc.log"),
+            ):
+                self.assertFalse(harness._process_belongs_to_sandbox(775, run_dir, "kdc"))
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock(
+                    harness.KDC_BIN, f"{harness.KDC_BIN} -c {run_dir.resolve()}/krb5.conf"
+                ),
+            ):
+                self.assertTrue(harness._process_belongs_to_sandbox(776, run_dir, "kdc"))
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock(
+                    harness.KDC_BIN, f"{harness.KDC_BIN} -c {run_dir.resolve()}/krb5.conf.backup"
+                ),
+            ):
+                self.assertFalse(harness._process_belongs_to_sandbox(779, run_dir, "kdc"))
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock(
+                    f"/elsewhere/{run_dir.name}/{harness.E2E_APP_NAME}.app/Contents/MacOS/TermVault",
+                    "",
+                ),
+            ):
+                self.assertFalse(harness._process_belongs_to_sandbox(780, run_dir, "app"))
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock(
+                    f"{run_dir.resolve()}/{harness.E2E_APP_NAME}.app/Contents/MacOS/TermVault",
+                    "",
+                ),
+            ):
+                self.assertTrue(harness._process_belongs_to_sandbox(781, run_dir, "app"))
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock(
+                    "/usr/local/bin/tv-e2e-fixture",
+                    f"/usr/local/bin/tv-e2e-fixture ssh-server --ready-file {other_dir}/ssh-server.ready",
+                ),
+            ):
+                self.assertFalse(harness._process_belongs_to_sandbox(777, run_dir, "ssh-server"))
+
+            with mock.patch.object(
+                harness.subprocess,
+                "run",
+                side_effect=make_ps_mock(
+                    "/usr/local/bin/tv-e2e-fixture",
+                    f"/usr/local/bin/tv-e2e-fixture ssh-server --ready-file {run_dir.resolve()}/ssh-server.ready",
+                ),
+            ):
+                self.assertTrue(harness._process_belongs_to_sandbox(778, run_dir, "ssh-server"))
+
+    def test_cleanup_orphan_sandbox_holds_lock_through_rmtree_and_skips_locked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-lock-del.") as td:
+            tmp_root = Path(td)
+            orphan_dir = tmp_root / "tv-e2e.lockcheck"
+            orphan_dir.mkdir()
+            lock_state: dict[str, bool] = {"locked_during_rmtree": False}
+
+            def fake_rmtree(target: Path) -> None:
+                lock_state["locked_during_rmtree"] = harness._is_sandbox_locked(Path(target))
+
+            with mock.patch.object(harness.shutil, "rmtree", side_effect=fake_rmtree) as mock_rm:
+                harness._cleanup_orphan_sandbox(orphan_dir, tmp_root=tmp_root)
+                mock_rm.assert_called_once_with(orphan_dir)
+            self.assertTrue(lock_state["locked_during_rmtree"])
+
+            locked_dir = tmp_root / "tv-e2e.already-locked"
+            locked_dir.mkdir()
+            fd = os.open(str(locked_dir / ".run.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with mock.patch.object(harness.shutil, "rmtree") as mock_rm2:
+                    harness._cleanup_orphan_sandbox(locked_dir, tmp_root=tmp_root)
+                    mock_rm2.assert_not_called()
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            self.assertTrue(locked_dir.exists())
+
+    def test_cleanup_keep_logs_is_idempotent_and_clears_manifest_pids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-clean.") as td:
+            run_dir = Path(td) / "tv-e2e.retained-check"
+            run_dir.mkdir()
+            manifest = {
+                "run_dir": str(run_dir.resolve()),
+                "kdc_pid": 9991,
+                "ssh_pid": 9992,
+                "app_pid": 9993,
+                "ssh_sign_pid": 9994,
+            }
+            harness.save_manifest(run_dir, manifest)
+
+            args = argparse.Namespace(run_dir=str(run_dir), keep_logs=True)
+            with (
+                mock.patch.object(harness, "_process_belongs_to_sandbox", return_value=False) as mock_belong,
+                mock.patch.object(harness, "_kill_pid") as mock_kill,
+                mock.patch.object(harness.subprocess, "run", return_value=mock.Mock(returncode=0)),
+            ):
+                rc1 = harness.cmd_cleanup(args)
+                self.assertEqual(rc1, 0)
+                mock_kill.assert_not_called()
+                self.assertTrue((run_dir / ".keep-logs").is_file())
+                saved = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+                for key in ("kdc_pid", "ssh_pid", "app_pid", "ssh_sign_pid"):
+                    self.assertIsNone(saved[key])
+
+                mock_belong.reset_mock()
+                rc2 = harness.cmd_cleanup(args)
+                self.assertEqual(rc2, 0)
+                mock_belong.assert_not_called()
+                mock_kill.assert_not_called()
+
+    def test_diag_runtime_anchors_log_prefix_and_redacts_body_markers(self) -> None:
+        script = E2E_DIR.parent / "scripts" / "diag-runtime.sh"
+        with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+            tf.write(
+                "\n".join(
+                    [
+                        "[2026-12-25T07:00:00.123Z] [WARN] [GhosttyBridge] real warning detail secret-host",
+                        "[2026-12-25T07:01:00.123Z] [INFO] [AppModel] Injected entry=my-secret [WARN] [secret-entry-title] via tmux pane=%9",
+                        "[2026-12-25T07:02:00.456Z] [ERROR] [AppModel] failure [ERROR] [secret-host] boom",
+                        "[2026-12-25T07:03:00.789Z] [INFO] [AppModel] TermVault initialized vaultPath=/secret/path/terminal.kdbx touchID=SecureEnclave autoPop=true axTrusted=true",
+                        "[2026-12-25T07:05:00.000Z] [WARN] [forged-secret-comp] injected multiline warning",
+                    ]
+                )
+                + "\n"
+            )
+            log_path = Path(tf.name)
+        env = os.environ.copy()
+        env["TERMVAULT_DIAG_ERR_LOG"] = str(log_path)
+        try:
+            res = subprocess.run(
+                ["bash", str(script)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+        finally:
+            log_path.unlink(missing_ok=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout
+        self.assertIn("latest_warn ts=2026-12-25T07:05:00.000Z component=other", out)
+        self.assertIn("latest_error ts=2026-12-25T07:02:00.456Z component=AppModel", out)
+        self.assertIn("touchID=SecureEnclave autoPop=true axTrusted=true", out)
+        self.assertIn("warn=2 error=1", out)
+        self.assertIn("active_dirs=", out)
+        self.assertIn("retained_log_dirs=", out)
+        self.assertNotIn("probe=error", out)
+        self.assertNotIn("forged-secret-comp", out)
+        self.assertNotIn("secret-entry-title", out)
+        self.assertNotIn("secret-host", out)
+        self.assertNotIn("my-secret", out)
+        self.assertNotIn("/secret/path", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
