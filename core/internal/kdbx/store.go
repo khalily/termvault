@@ -16,8 +16,8 @@ import (
 	"github.com/tobischo/gokeepasslib/v3"
 	w "github.com/tobischo/gokeepasslib/v3/wrappers"
 
-	"termvault/core/internal/mem"
-	"termvault/core/internal/totp"
+	"github.com/khalily/termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/totp"
 )
 
 const (
@@ -271,6 +271,86 @@ func (s *VaultStore) Open(path, password, keyFilePath string) error {
 	s.masterPass = []byte(password)
 	s.keyFileData = keyData
 	s.unlocked = true
+	return nil
+}
+
+// Create initializes a new KDBX 4.0 vault atomically with mode 0600, refuses to overwrite an existing file,
+// verifies it via an in-memory round-trip decode, and leaves the store unlocked on success.
+func (s *VaultStore) Create(path, password, keyFilePath, databaseName string) error {
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return fmt.Errorf("%w: vault path is required", ErrInvalidArgument)
+	}
+	cleanKeyFile := strings.TrimSpace(keyFilePath)
+	if password == "" && cleanKeyFile == "" {
+		return fmt.Errorf("%w: master password or key file is required", ErrInvalidArgument)
+	}
+	if _, err := os.Stat(cleanPath); err == nil {
+		return fmt.Errorf("vault already exists at %s: %w", cleanPath, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat vault %s: %w", cleanPath, err)
+	}
+
+	var keyData []byte
+	var err error
+	if cleanKeyFile != "" {
+		keyData, err = os.ReadFile(cleanKeyFile)
+		if err != nil {
+			return fmt.Errorf("read key file %s: %w", cleanKeyFile, err)
+		}
+	}
+	keepKeyData := false
+	defer func() {
+		if !keepKeyData {
+			mem.ZeroBytes(keyData)
+		}
+	}()
+
+	creds, err := buildCredentials(password, keyData)
+	if err != nil {
+		return fmt.Errorf("build credentials: %w", err)
+	}
+	dbName := strings.TrimSpace(databaseName)
+	if dbName == "" {
+		dbName = "TermVault"
+	}
+
+	db := gokeepasslib.NewDatabase(gokeepasslib.WithDatabaseKDBXVersion40())
+	db.Credentials = creds
+	db.Content.Meta.DatabaseName = dbName
+	db.Content.Meta.RecycleBinEnabled = newBool(true)
+
+	root := gokeepasslib.NewGroup()
+	root.Name = "Root"
+	db.Content.Root = &gokeepasslib.RootData{Groups: []gokeepasslib.Group{root}}
+
+	if err := db.LockProtectedEntries(); err != nil {
+		return fmt.Errorf("lock protected entries: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := gokeepasslib.NewEncoder(&buf).Encode(db); err != nil {
+		return fmt.Errorf("encode new vault: %w", err)
+	}
+	encoded := buf.Bytes()
+	defer mem.ZeroBytes(encoded)
+
+	verifiedDB, err := decodeDatabase(encoded, password, keyData)
+	if err != nil {
+		return fmt.Errorf("round-trip integrity check failed: %w", err)
+	}
+	if err := writeFileAtomic0600(cleanPath, encoded); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clearLocked()
+	s.db = verifiedDB
+	s.path = cleanPath
+	s.masterPass = []byte(password)
+	s.keyFileData = keyData
+	s.unlocked = true
+	keepKeyData = true
 	return nil
 }
 

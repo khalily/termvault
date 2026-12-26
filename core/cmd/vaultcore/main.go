@@ -21,10 +21,10 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"termvault/core/internal/kdbx"
-	"termvault/core/internal/mem"
-	"termvault/core/internal/rpc"
-	"termvault/core/internal/sshagent"
+	"github.com/khalily/termvault/core/internal/kdbx"
+	"github.com/khalily/termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/rpc"
+	"github.com/khalily/termvault/core/internal/sshagent"
 )
 
 type Engine struct {
@@ -96,6 +96,19 @@ func (e *Engine) unlockInternal(path, password, keyFile string) error {
 		log.Printf("[vaultcore] warning syncing SSH keys after unlock: %v", err)
 	}
 	log.Printf("[vaultcore] unlocked vault=%s name=%q", path, e.store.DatabaseName())
+	return nil
+}
+
+func (e *Engine) createInternal(path, password, keyFile, databaseName string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.store.Create(path, password, keyFile, databaseName); err != nil {
+		return err
+	}
+	if err := e.syncSSHKeysFromStoreLocked(); err != nil {
+		log.Printf("[vaultcore] warning syncing SSH keys after create: %v", err)
+	}
+	log.Printf("[vaultcore] created vault=%s name=%q", path, e.store.DatabaseName())
 	return nil
 }
 
@@ -247,6 +260,23 @@ func (e *Engine) registerHandlers() {
 		}
 		if err := e.unlockInternal(p.Path, p.Password, p.KeyFilePath); err != nil {
 			log.Printf("[vaultcore] vault.open failed path=%s: %v", p.Path, err)
+			return nil, err
+		}
+		return e.statusPayload(), nil
+	})
+
+	c.Handle("vault.create", func(_ context.Context, params json.RawMessage) (any, error) {
+		var p struct {
+			Path         string `json:"path"`
+			Password     string `json:"password"`
+			KeyFilePath  string `json:"keyFilePath"`
+			DatabaseName string `json:"databaseName"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, fmt.Errorf("invalid vault.create params: %w", err)
+		}
+		if err := e.createInternal(p.Path, p.Password, p.KeyFilePath, p.DatabaseName); err != nil {
+			log.Printf("[vaultcore] vault.create failed path=%s: %v", p.Path, err)
 			return nil, err
 		}
 		return e.statusPayload(), nil

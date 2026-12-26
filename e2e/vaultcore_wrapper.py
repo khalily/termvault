@@ -4,8 +4,9 @@
 Security invariants:
 1. Enforces `--data-dir` equals TERMVAULT_E2E_DATA_DIR strictly.
 2. Derives the synthetic master password in memory (never from argv/disk/logs).
-3. Unlocks only TERMVAULT_E2E_VAULT_PATH and rejects any forwarded vault.open or
-   vault.merge_file pointing outside that synthetic vault's parent directory.
+3. Unlocks only TERMVAULT_E2E_VAULT_PATH and rejects any forwarded vault.open,
+   vault.create, vault.reload, vault.backup, or vault.merge_file pointing outside
+   that synthetic vault's parent directory.
 """
 
 from __future__ import annotations
@@ -153,6 +154,11 @@ def main() -> int:
                         target = params.get("path", "")
                         if not _is_within_dir(target, allowed_vault_dir):
                             _reject_outside(req_id, "vault.open")
+                            continue
+                    elif method == "vault.create":
+                        target = params.get("path", "")
+                        if not _is_within_dir(target, allowed_vault_dir):
+                            _reject_outside(req_id, "vault.create")
                             continue
                     elif method == "vault.reload":
                         target = params.get("path", "")

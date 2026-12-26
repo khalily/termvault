@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/mem"
 )
 
 type GeneratedKeyPair struct {

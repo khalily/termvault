@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/mem"
 )
 
 type Algorithm string

@@ -20,7 +20,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
-	"termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/mem"
 )
 
 const (

@@ -1455,5 +1455,78 @@ class TestProjectShortcutsAndLiveScript(unittest.TestCase):
         self.assertTrue(any("--check-only" in c["command"] for c in commands))
 
 
+class TestVaultcoreWrapperSandbox(unittest.TestCase):
+    def test_vault_create_blocks_outside_sandbox_and_forwards_inside(self) -> None:
+        wrapper = E2E_DIR / "vaultcore_wrapper.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            sandbox_dir = root / "sandbox"
+            outside_dir = root / "outside"
+            sandbox_dir.mkdir(parents=True)
+            outside_dir.mkdir(parents=True)
+            vault_path = sandbox_dir / "fixture.kdbx"
+            fake_core = root / "fake_core.py"
+            fake_core.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env python3",
+                        "import json, sys",
+                        "for line in sys.stdin:",
+                        "    msg = json.loads(line)",
+                        "    req_id = msg.get('id')",
+                        "    method = msg.get('method')",
+                        "    if req_id is None:",
+                        "        continue",
+                        "    resp = {'id': req_id, 'result': {'echoed_method': method, 'path': (msg.get('params') or {}).get('path', '')}}",
+                        "    sys.stdout.write(json.dumps(resp) + '\\n')",
+                        "    sys.stdout.flush()",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_core, 0o755)
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "TERMVAULT_E2E_CORE_BIN": str(fake_core),
+                    "TERMVAULT_E2E_DATA_DIR": str(data_dir),
+                    "TERMVAULT_E2E_VAULT_PATH": str(vault_path),
+                    "TERMVAULT_E2E_RUN_ID": "unit-test-run",
+                    "TERMVAULT_E2E_AUTO_UNLOCK": "0",
+                }
+            )
+            requests = [
+                json.dumps({"id": 1, "method": "vault.create", "params": {"path": str(outside_dir / "escape.kdbx")}}),
+                json.dumps({"id": 2, "method": "vault.create", "params": {"path": str(sandbox_dir / "new.kdbx")}}),
+            ]
+            proc = subprocess.run(
+                [sys.executable, "-B", str(wrapper), "--data-dir", str(data_dir)],
+                input="\n".join(requests) + "\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            responses = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
+            self.assertIn(1, responses)
+            self.assertEqual(responses[1].get("error", {}).get("code"), -32099, responses[1])
+            self.assertIn(2, responses)
+            self.assertEqual(
+                responses[2].get("result", {}).get("echoed_method"),
+                "vault.create",
+                responses[2],
+            )
+            self.assertEqual(
+                responses[2].get("result", {}).get("path"),
+                str(sandbox_dir / "new.kdbx"),
+                responses[2],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

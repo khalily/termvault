@@ -15,8 +15,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"termvault/core/internal/kdbx"
-	"termvault/core/internal/sshagent"
+	"github.com/khalily/termvault/core/internal/kdbx"
+	"github.com/khalily/termvault/core/internal/sshagent"
 )
 
 func TestCreateVaultRoundTripWithVaultStore(t *testing.T) {

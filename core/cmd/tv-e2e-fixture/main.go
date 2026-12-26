@@ -25,9 +25,9 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
-	"termvault/core/internal/kdbx"
-	"termvault/core/internal/mem"
-	"termvault/core/internal/sshagent"
+	"github.com/khalily/termvault/core/internal/kdbx"
+	"github.com/khalily/termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/sshagent"
 )
 
 type sshKeySpec struct {

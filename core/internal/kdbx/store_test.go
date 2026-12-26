@@ -254,3 +254,115 @@ func TestVaultStoreBackupSnapshot(t *testing.T) {
 		t.Fatalf("expected 0600 snapshot perm, got %o", info.Mode().Perm())
 	}
 }
+
+func TestVaultStoreCreateAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "nested", "terminal.kdbx")
+
+	store := NewVaultStore()
+	if err := store.Create(dbPath, "new-master-pass", "", "MyTermVault"); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if !store.IsUnlocked() {
+		t.Fatalf("expected store to be unlocked after Create")
+	}
+	if store.DatabaseName() != "MyTermVault" {
+		t.Fatalf("expected database name MyTermVault, got %q", store.DatabaseName())
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatalf("created vault missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 vault perm, got %o", info.Mode().Perm())
+	}
+
+	sum, err := store.UpsertPasswordEntry(UpsertPasswordInput{
+		Title:    "bastion.example.com",
+		Username: "alice",
+		Password: "synthetic-password",
+	})
+	if err != nil {
+		t.Fatalf("UpsertPasswordEntry failed: %v", err)
+	}
+	if err := store.SaveAtomic(""); err != nil {
+		t.Fatalf("SaveAtomic failed: %v", err)
+	}
+	store.Lock()
+
+	reopened := NewVaultStore()
+	if err := reopened.Open(dbPath, "new-master-pass", ""); err != nil {
+		t.Fatalf("Open after Create failed: %v", err)
+	}
+	entries, err := reopened.ListEntries(false)
+	if err != nil {
+		t.Fatalf("ListEntries failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].UUID != sum.UUID {
+		t.Fatalf("expected persisted entry %s, got %+v", sum.UUID, entries)
+	}
+}
+
+func TestVaultStoreCreateRefusesOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "existing.kdbx")
+	sentinel := []byte("original-content")
+	if err := os.WriteFile(dbPath, sentinel, 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+
+	store := NewVaultStore()
+	err := store.Create(dbPath, "pw", "", "Overwrite")
+	if err == nil {
+		t.Fatalf("expected Create to refuse overwriting existing file")
+	}
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected already exists error, got %v", err)
+	}
+	got, readErr := os.ReadFile(dbPath)
+	if readErr != nil {
+		t.Fatalf("read sentinel: %v", readErr)
+	}
+	if string(got) != string(sentinel) {
+		t.Fatalf("existing file was modified")
+	}
+}
+
+func TestVaultStoreCreateWithKeyFile(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "with-key.kdbx")
+	keyPath := filepath.Join(dir, "test.keyx")
+	if err := os.WriteFile(keyPath, []byte("synthetic-keyfile-material-32bytes!!"), 0o600); err != nil {
+		t.Fatalf("write key file: %v", err)
+	}
+
+	store := NewVaultStore()
+	if err := store.Create(dbPath, "pw-plus-key", keyPath, ""); err != nil {
+		t.Fatalf("Create with key file failed: %v", err)
+	}
+	if store.DatabaseName() != "TermVault" {
+		t.Fatalf("expected default database name TermVault, got %q", store.DatabaseName())
+	}
+	store.Lock()
+
+	withoutKey := NewVaultStore()
+	if err := withoutKey.Open(dbPath, "pw-plus-key", ""); err == nil {
+		t.Fatalf("expected Open without key file to fail")
+	}
+
+	withKey := NewVaultStore()
+	if err := withKey.Open(dbPath, "pw-plus-key", keyPath); err != nil {
+		t.Fatalf("expected Open with key file to succeed: %v", err)
+	}
+}
+
+func TestVaultStoreCreateValidatesInput(t *testing.T) {
+	store := NewVaultStore()
+	if err := store.Create("", "pw", "", "Demo"); err == nil {
+		t.Fatalf("expected error on empty path")
+	}
+	dir := t.TempDir()
+	if err := store.Create(filepath.Join(dir, "empty-creds.kdbx"), "", "", "Demo"); err == nil {
+		t.Fatalf("expected error on empty password and keyfile")
+	}
+}
