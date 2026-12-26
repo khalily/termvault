@@ -1,6 +1,9 @@
-# TermVault Orca 后台 L3 E2E 执行协议
+# TermVault Orca 后台 L2b 与真机 L3 E2E 执行协议
 
-本协议是 TermVault 在 **Orca** 环境下的默认桌面端到端（L3）执行规范，使用后台无打扰的 `orca computer` 驱动隔离版 **`TermVault E2E`**（`io.termvault.app.e2e`），不抢占用户前台窗口、键盘焦点或鼠标指针。
+本协议定义 TermVault 在 **Orca** 环境下的两类桌面端到端执行规范（保留原文件名以维持文档链接兼容）：
+
+- **L2b 后台静默模拟层（Run A `app_window` + Run B `terminal_hud --terminal-backend simulated`）**：使用后台无打扰 `orca computer` 驱动隔离版 **`TermVault E2E`**（`io.termvault.app.e2e`，`LSUIElement=true`、`layer=-1`），不抢占前台窗口、键盘焦点或鼠标指针，开发内循环全自动执行、不弹确认卡片。
+- **L3 真机前台验收层（`terminal_hud --terminal-backend ghostty --manage-prod-app`）**：专留给模拟终端与 `layer=-1` 覆盖不到的真实 Ghostty AppleScript、AX 屏尾读取、真实 `.floating`/`.modalPanel` 焦点交还及正式版避让恢复，**必须经 `ask_question` 卡片确认或由用户显式点击 `orca.yaml` 项目快捷指令 / `/tv-live-e2e` 后执行**。
 
 > 非 Orca 环境回退通道：[`e2e/CODEX_TEST_PROMPT.md`](CODEX_TEST_PROMPT.md)。
 
@@ -13,14 +16,14 @@
 5. **回车前必须核对弹窗目标**：终端 HUD 正向用例发送 `press-key --key Return` 前，先核验横幅文案与首位条目与 `e2e/cases/catalog.json` 一致；不一致则立即中止并保留脱敏日志。
 6. **结束必清理**：通过时运行 `cleanup --run-dir "$RUN_DIR"`；失败或中断时运行 `cleanup --run-dir "$RUN_DIR" --keep-logs`。
 
-## Run B：`terminal_hud` 后台一键执行（默认无打扰模拟终端）
+## L2b · Run B：`terminal_hud` 后台一键执行（默认无打扰模拟终端）
 
 默认采用 **`--terminal-backend simulated`**：通过单线程本地 PTY 宿主（`e2e/harness.py pty-host` + `0600` Unix socket）跑通真实的 `TerminalPromptWatcher`、`TTYInspector`（`/bin/ps`、`tcgetattr`、隔离 `tmux`）、`QuickAccessPanel` / `QuickAccessView`、回环 KDC / SSH 与 `orca computer` 后台 AX 按键，**零 Ghostty 窗口、零前台抢占、与正式版 `io.termvault.app` 零冲突**；`E2ERuntimeConfig` 硬限定仅 `.e2e` Bundle ID 生效，部署到正式版 `/Applications/TermVault.app` 100% 保持原生产行为。
 
-开发内循环默认命令（含 `--allow-locked-defer`，锁屏时静默延后、零 LLM 消耗、零弹窗打断）：
+开发内循环默认命令（含 `--allow-locked-defer`，锁屏时静默延后为 `L2_DEFERRED_LOCKED`、零 LLM 消耗、零弹窗打断）：
 
 ```bash
-make e2e-orca-hud
+make e2e-l2-bg-hud
 ```
 
 合并 / 发版严格门禁（不加 `--allow-locked-defer`，锁屏时返回退出码 `4`）：
@@ -29,9 +32,24 @@ make e2e-orca-hud
 python3 -B e2e/orca_l3.py run --suite terminal_hud
 ```
 
-如需显式跑真实 Ghostty 窗口回归（会激活 Ghostty），传 `--terminal-backend ghostty`；其中直连用例（`direct_ssh_remote_kinit`）如遇正式版 `io.termvault.app` 干扰，可加 `--manage-prod-app`（脚本会在 `finally` 中无条件 `launchctl bootstrap` 恢复）。
+## L3 真机前台验收协议（测前卡片确认 / 一键快捷指令）
 
-## Run A：`app_window` 后台 Agent 驱动执行（12 条）
+仅当 `make e2e-select-suite` 输出 `NEEDS_LIVE_L3=true`（命中真实 Ghostty、AX、热键、焦点层级、签名/TCC/Touch ID 或真机脚本盲区），且用户通过 `ask_question` 确认卡片同意，或用户主动触发快捷指令时，才允许运行真机前台模式：
+
+```bash
+# 只读预检盲区、锁屏状态、Orca 能力与 Ghostty（零抢屏）
+make e2e-l3-check
+
+# 一键运行真机前台 L3（默认带 3 秒倒计时提示，自动暂停并在 finally 中恢复正式版）
+make e2e-l3-live
+
+# 卡片确认后或 /tv-live-e2e 调用（跳过倒计时）
+bash scripts/run-live-l3.sh --yes
+```
+
+> 严禁在未经用户确认的情况下由 Agent 自行调用 `--terminal-backend ghostty`。手动真机运行不传 `--allow-locked-defer`，锁屏时明确返回退出码 `4`。
+
+## L2b · Run A：`app_window` 后台 Agent 驱动执行（12 条）
 
 1. 启动隔离主窗口会话：
    ```bash

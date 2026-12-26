@@ -822,22 +822,26 @@ def run_cli_plan(
     route_info: Dict[str, Any] = {}
     if suite == "auto":
         changed = harness.collect_changed_files(base_ref=base_ref, repo_root=REPO_ROOT)
-        route_info = harness.select_e2e_suite(changed)
+        diff_hunks = harness.collect_changed_diff_hunks(changed, base_ref=base_ref, repo_root=REPO_ROOT)
+        route_info = harness.select_e2e_suite(changed, diff_text_by_file=diff_hunks)
         resolved_suite = route_info["suite"]
         if resolved_suite == "none":
             return 0, {
                 "status": "SKIPPED_NONE",
                 "suite": "none",
                 "route": route_info,
+                "needs_live_l3": bool(route_info.get("needs_live_l3", False)),
                 "exit_code": 0,
             }
 
     hud_cases, win_cases = _select_cases(resolved_suite)
+    needs_live: Optional[bool] = bool(route_info.get("needs_live_l3", False)) if route_info else None
     if dry_run:
         return 0, {
             "status": "DRY_RUN",
             "suite": resolved_suite,
             "route": route_info,
+            "needs_live_l3": needs_live,
             "terminal_hud_cases": [c["id"] for c in hud_cases],
             "app_window_cases": [c["id"] for c in win_cases],
             "exit_code": 0,
@@ -851,6 +855,7 @@ def run_cli_plan(
             "status": "BLOCKED",
             "suite": resolved_suite,
             "route": route_info,
+            "needs_live_l3": needs_live,
             "sections": [],
             "notes": [str(exc)],
             "exit_code": 5,
@@ -892,6 +897,7 @@ def run_cli_plan(
         "status": overall_status,
         "suite": resolved_suite,
         "route": route_info,
+        "needs_live_l3": needs_live,
         "sections": sections,
         "exit_code": overall_rc,
     }
@@ -926,6 +932,30 @@ def _render_markdown(payload: Dict[str, Any]) -> str:
                     f"| `{_escape_md_cell(c['id'])}` | `{_escape_md_cell(c['status'])}` | "
                     f"{_escape_md_cell(c.get('observation', ''))} | {_escape_md_cell(c.get('evidence', ''))} |"
                 )
+        lines.append("")
+    route = payload.get("route") or {}
+    if route.get("needs_live_l3"):
+        scopes = ", ".join(str(s) for s in route.get("live_l3_scopes", [])) or "none"
+        cmd = str(route.get("live_l3_command") or "make e2e-l3-live")
+        lines.extend(
+            [
+                "## Real-Machine L3 Recommendation",
+                "",
+                "- **Needs Live L3**: `true`",
+                f"- **Scopes**: `{scopes}`",
+                f"- **Recommended Command**: `{cmd}`",
+            ]
+        )
+        reasons = route.get("live_l3_reasons") or []
+        if reasons:
+            lines.append("- **Reasons**:")
+            for reason in reasons:
+                lines.append(f"  - {reason}")
+        manual_checks = route.get("manual_checks") or []
+        if manual_checks:
+            lines.append("- **Manual Checks**:")
+            for chk in manual_checks:
+                lines.append(f"  - {chk}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

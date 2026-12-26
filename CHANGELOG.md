@@ -21,6 +21,7 @@
 - 新增主窗口标准 macOS 快捷键（`⌘N` 新建终端密码、`⇧⌘N` 导入/生成 SSH 密钥、`⌘F` 聚焦搜索框、`⌘,` 打开设置、`⌘L` 锁定密码库）与工具栏「新建」菜单自定义无障碍操作（`toolbar-new-menu`），便于键盘与后台无障碍自动化操作。
 - 新增 E2E 隔离启动与触发 `--no-activate` 模式（`TermVaultApp`、`e2e/harness.py`、`e2e/orca_l3.py`），并扩展 `inspect-windows` 的 `panel_window_count` 与脱敏 `SSH authorization sheet requested` 日志标记以兼容主窗最小化/后台场景。
 - 新增无打扰模拟终端 L3 E2E 模式（`E2ERuntimeConfig` 硬限定仅 `io.termvault.app.e2e` 生效，`io.termvault.app` 正式版硬禁用）：默认 `--terminal-backend simulated` 通过单线程本地 PTY 宿主（`e2e/harness.py pty-host` + `0600` Unix socket `e2e-terminal.sock`）提供真实 `/dev/ttysXXX`、`/bin/ps`、`tcgetattr` 与隔离 `tmux` 链路；E2E 隔离包设 `LSUIElement=true` 与 `.accessory` 策略，主窗、SwiftUI Sheet、`QuickAccessPanel` 与 `SSHAuthPanel` 均锁定次正常窗口层 `layer = -1` + `orderBack(nil)` 且不触发 `NSApp.activate` 或 Ghostty AppleScript 抢屏，`cmd_verify` 额外校验 `min_target_z > compare_normal_z` 防止视觉 Z 序抢占（原 `--terminal-backend ghostty` 保留为显式可选模式）。
+- 新增 Diff 感知真机 L3 盲区检测与一键真机快捷指令：`e2e/harness.py select-suite` 新增路径级与 diff hunk 级盲区评估（`l2_suite` / `needs_live_l3` / `live_l3_scopes` / `live_l3_matched_files` / `live_l3_reasons` / `live_l3_command` / `manual_checks`），`e2e/orca_l3.py` 在 `--dry-run` 与 Markdown 报告透传推荐信息；新增 `scripts/run-live-l3.sh`（支持 `--check-only`、`--yes`、`--build-verify`）、`orca.yaml` 原生 `commands:` 点击式项目快捷指令、`.agents/skills/tv-live-e2e/SKILL.md`（`/tv-live-e2e`）及 `Makefile` 的 `e2e-l2-*` / `e2e-l3-*` 目标（完整保留旧目标兼容别名）。
 
 ### 修复
 
@@ -42,6 +43,7 @@
 ### 变更
 
 - 对 `core/internal/kdbx/keeagent.go` 执行 `gofmt` 格式化以对齐仓库门禁（无逻辑变更）。
+- 重构三层测试金字塔职责为 **L1（单元与静态门禁）/ L2（全自动零打扰 E2E：L2a 无头回环 + L2b 后台静默模拟 GUI）/ L3（真机前台验收）**：L1 与 L2 在开发内循环全自动静默执行，L3 仅在命中模拟盲区且经 `ask_question` 卡片确认或用户手动点击快捷指令时触发，严禁未经确认运行 `--terminal-backend ghostty`。
 
 ## [0.1.0] - 2026-12-24
 

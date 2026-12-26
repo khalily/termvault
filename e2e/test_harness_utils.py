@@ -1088,5 +1088,372 @@ class TestSimulatedTerminalHostAndVerify(unittest.TestCase):
             self.assertIsNone(harness.load_manifest(run_dir)["pty_host_pid"])
 
 
+class TestLiveL3BlindSpotDetection(unittest.TestCase):
+    def test_non_blind_spot_files_return_false(self) -> None:
+        files = [
+            "README.md",
+            "docs/e2e-testing.md",
+            "core/internal/kdbx/store.go",
+            "core/cmd/tv/main.go",
+            "app/Sources/TermVaultCore/UI/EntryEditorView.swift",
+            "app/Sources/TermVaultCore/UI/SettingsView.swift",
+            "app/Sources/TermVaultCore/UI/UnlockView.swift",
+            "app/Sources/TermVaultCore/UI/Components.swift",
+            "app/Tests/TermVaultAppTests/TTYInspectorTests.swift",
+        ]
+        for path in files:
+            with self.subTest(path=path):
+                result = harness.select_e2e_suite([path])
+                self.assertEqual(result["l2_suite"], result["suite"])
+                self.assertFalse(result["needs_live_l3"])
+                self.assertEqual(result["live_l3_scopes"], [])
+                self.assertEqual(result["live_l3_matched_files"], [])
+                self.assertEqual(result["live_l3_reasons"], [])
+                self.assertEqual(result["live_l3_command"], "")
+                self.assertEqual(result["manual_checks"], [])
+
+    def test_path_always_blind_spot_files(self) -> None:
+        cases = [
+            ("app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift", "ghostty_hud", False),
+            ("app/Sources/TermVaultCore/Terminal/TerminalAccessibilityReader.swift", "ghostty_hud", False),
+            ("app/Sources/TermVaultCore/Terminal/HotKeyManager.swift", "ghostty_hud", False),
+            ("app/Sources/TermVaultCore/Terminal/TerminalPromptWatcher.swift", "ghostty_hud", False),
+            ("app/Sources/TermVaultCore/CoreBridge/E2ERuntimeConfig.swift", "ghostty_hud", False),
+            ("app/Sources/TermVaultCore/UI/QuickAccessPanel.swift", "panel_focus", False),
+            ("app/Sources/TermVaultCore/UI/SSHAuthSheet.swift", "panel_focus", False),
+            ("app/Sources/TermVaultApp/TermVaultApp.swift", "panel_focus", False),
+            ("app/Resources/Info.plist", "install_tcc", True),
+            ("scripts/package-app.sh", "install_tcc", True),
+            ("scripts/install.sh", "install_tcc", True),
+            ("app/Sources/TermVaultCore/CoreBridge/Identifiers.swift", "install_tcc", True),
+            ("app/Sources/TermVaultCore/Security/BiometricKeyStore.swift", "install_tcc", True),
+            ("scripts/run-live-l3.sh", "live_harness", False),
+        ]
+        for path, expected_scope, expect_manual in cases:
+            with self.subTest(path=path):
+                result = harness.select_e2e_suite([path], diff_text_by_file={})
+                self.assertTrue(result["needs_live_l3"])
+                self.assertIn(expected_scope, result["live_l3_scopes"])
+                self.assertEqual(result["live_l3_matched_files"], [path])
+                self.assertEqual(result["live_l3_command"], "make e2e-l3-live")
+                self.assertTrue(any(path in r for r in result["live_l3_reasons"]))
+                if expect_manual:
+                    self.assertTrue(result["manual_checks"])
+                else:
+                    self.assertEqual(result["manual_checks"], [])
+                if path == "scripts/run-live-l3.sh":
+                    self.assertEqual(result["suite"], "none")
+                    self.assertEqual(result["l2_suite"], "none")
+
+    def test_hunk_aware_files_distinguish_benign_vs_sensitive_hunks(self) -> None:
+        benign_app_model = "app/Sources/TermVaultCore/AppModel.swift"
+        res_benign = harness.select_e2e_suite(
+            [benign_app_model],
+            diff_text_by_file={benign_app_model: "@@ -100,3 +100,4 @@ func filteredEntries\n+ let filtered = entries.filter { !$0.inRecycleBin }"},
+        )
+        self.assertFalse(res_benign["needs_live_l3"])
+        self.assertEqual(res_benign["live_l3_scopes"], [])
+
+        res_header_hit = harness.select_e2e_suite(
+            [benign_app_model],
+            diff_text_by_file={benign_app_model: "@@ -870,5 +870,6 @@ func reactivateApp(pid: pid_t)\n+ let ok = true"},
+        )
+        self.assertTrue(res_header_hit["needs_live_l3"])
+        self.assertEqual(res_header_hit["live_l3_scopes"], ["ghostty_hud"])
+
+        res_policy_hit = harness.select_e2e_suite(
+            [benign_app_model],
+            diff_text_by_file={benign_app_model: "+ NSApp.setActivationPolicy(.accessory)"},
+        )
+        self.assertTrue(res_policy_hit["needs_live_l3"])
+        self.assertEqual(res_policy_hit["live_l3_scopes"], ["panel_focus"])
+
+        res_bio_hit = harness.select_e2e_suite(
+            [benign_app_model],
+            diff_text_by_file={benign_app_model: "+ try bioStore.enable()"},
+        )
+        self.assertTrue(res_bio_hit["needs_live_l3"])
+        self.assertEqual(res_bio_hit["live_l3_scopes"], ["install_tcc"])
+        self.assertTrue(res_bio_hit["manual_checks"])
+
+        for real_sym, expected_scope in (
+            ("+ let cfg = self.e2eConfig", "ghostty_hud"),
+            ("+ guard allowsDirectInjection else { return }", "ghostty_hud"),
+            ("@@ -500,2 +500,3 @@ func unlockWithTouchID()", "install_tcc"),
+        ):
+            with self.subTest(real_sym=real_sym):
+                r = harness.select_e2e_suite([benign_app_model], diff_text_by_file={benign_app_model: real_sym})
+                self.assertTrue(r["needs_live_l3"])
+                self.assertEqual(r["live_l3_scopes"], [expected_scope])
+
+        for fallback_path in (
+            "app/Sources/TermVaultCore/AppModel.swift",
+            "app/Sources/TermVaultCore/Terminal/SequenceExecutor.swift",
+            "app/Sources/TermVaultCore/Terminal/TTYInspector.swift",
+        ):
+            with self.subTest(fallback_path=fallback_path):
+                res_fb = harness.select_e2e_suite([fallback_path], diff_text_by_file=None)
+                self.assertTrue(res_fb["needs_live_l3"])
+                self.assertIn("ghostty_hud", res_fb["live_l3_scopes"])
+                self.assertTrue(any("保守" in r for r in res_fb["live_l3_reasons"]))
+
+        seq_path = "app/Sources/TermVaultCore/Terminal/SequenceExecutor.swift"
+        self.assertFalse(
+            harness.select_e2e_suite([seq_path], diff_text_by_file={seq_path: "+ let delayMs = 25"})["needs_live_l3"]
+        )
+        self.assertTrue(
+            harness.select_e2e_suite(
+                [seq_path],
+                diff_text_by_file={seq_path: "@@ -28,3 +28,4 @@ public static func liveGhostty()\n+ let ok = true"},
+            )["needs_live_l3"]
+        )
+
+        tty_path = "app/Sources/TermVaultCore/Terminal/TTYInspector.swift"
+        self.assertFalse(
+            harness.select_e2e_suite([tty_path], diff_text_by_file={tty_path: "+ let trimmed = line.trimmingCharacters(in: .whitespaces)"})["needs_live_l3"]
+        )
+        for tty_sym in (
+            "+ let snap = TerminalAccessibilityReader.read()",
+            "@@ -958,3 +958,4 @@ func inspectFrontmostTerminalForHUD()",
+            "+ let fg = focusedGhostty",
+        ):
+            with self.subTest(tty_sym=tty_sym):
+                self.assertTrue(
+                    harness.select_e2e_suite([tty_path], diff_text_by_file={tty_path: tty_sym})["needs_live_l3"]
+                )
+
+        ui_path = "app/Sources/TermVaultCore/UI/AccessibleControls.swift"
+        self.assertFalse(
+            harness.select_e2e_suite([ui_path], diff_text_by_file={ui_path: "+ field.placeholderString = \"Search\""})["needs_live_l3"]
+        )
+        for ui_sym in (
+            "+ window.level = E2ERuntimeConfig.backgroundWindowLevel",
+            "+ final class BackgroundOrderingView: NSView {}",
+        ):
+            with self.subTest(ui_sym=ui_sym):
+                ui_hit = harness.select_e2e_suite([ui_path], diff_text_by_file={ui_path: ui_sym})
+                self.assertTrue(ui_hit["needs_live_l3"])
+                self.assertEqual(ui_hit["live_l3_scopes"], ["panel_focus"])
+
+        harness_path = "e2e/harness.py"
+        self.assertFalse(
+            harness.select_e2e_suite([harness_path], diff_text_by_file={harness_path: "+ # benign comment"})["needs_live_l3"]
+        )
+        for harness_sym in (
+            "+ def _open_ghostty_window(cmd):",
+            "+ res = subprocess.run([OSASCRIPT_BIN, '-e', 'return 1'])",
+            "+ if manage_prod_app:",
+        ):
+            with self.subTest(harness_sym=harness_sym):
+                h_hit = harness.select_e2e_suite([harness_path], diff_text_by_file={harness_path: harness_sym})
+                self.assertTrue(h_hit["needs_live_l3"])
+                self.assertEqual(h_hit["live_l3_scopes"], ["live_harness"])
+
+    def test_collect_changed_diff_hunks_skips_git_when_no_hunk_files(self) -> None:
+        with mock.patch.object(harness.subprocess, "run") as mock_run:
+            result = harness.collect_changed_diff_hunks(["README.md", "core/internal/kdbx/store.go"])
+        self.assertEqual(result, {})
+        mock_run.assert_not_called()
+
+    def test_collect_changed_diff_hunks_reads_only_headers_and_changed_lines(self) -> None:
+        fake_diff = (
+            "diff --git a/app/Sources/TermVaultCore/AppModel.swift b/app/Sources/TermVaultCore/AppModel.swift\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/app/Sources/TermVaultCore/AppModel.swift\n"
+            "+++ b/app/Sources/TermVaultCore/AppModel.swift\n"
+            "@@ -100,4 +100,5 @@ func updateFilter()\n"
+            " let x = GhosttyBridge.bundleIdentifier\n"
+            "+let y = entries.count\n"
+            "+ ++counter\n"
+            "-let y = 0\n"
+            " return y\n"
+        )
+        target = "app/Sources/TermVaultCore/AppModel.swift"
+        seen_diff_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            if cmd[:2] == ["git", "diff"]:
+                seen_diff_cmds.append(cmd)
+                if "--cached" not in cmd and "main...HEAD" not in cmd:
+                    return mock.Mock(returncode=0, stdout=fake_diff, stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(harness.subprocess, "run", side_effect=fake_run):
+            hunks = harness.collect_changed_diff_hunks([target], base_ref="main")
+        self.assertTrue(seen_diff_cmds)
+        for cmd in seen_diff_cmds:
+            self.assertIn("-U0", cmd)
+            self.assertIn("--no-ext-diff", cmd)
+        hunk_text = hunks[target]
+        assert hunk_text is not None
+        self.assertIn("@@ -100,4 +100,5 @@ func updateFilter()", hunk_text)
+        self.assertIn("+let y = entries.count", hunk_text)
+        self.assertIn("+ ++counter", hunk_text)
+        self.assertIn("-let y = 0", hunk_text)
+        self.assertNotIn("+++ b/", hunk_text)
+        self.assertNotIn("GhosttyBridge", hunk_text)
+        self.assertFalse(harness.select_e2e_suite([target], diff_text_by_file=hunks)["needs_live_l3"])
+
+    def test_extract_diff_hunk_lines_ignores_file_headers_and_keeps_in_hunk_plus_minus(self) -> None:
+        raw = (
+            "diff --git a/foo.swift b/foo.swift\n"
+            "--- a/foo.swift\n"
+            "+++ b/foo.swift\n"
+            "@@ -1,2 +1,2 @@ func demo()\n"
+            "--- comment inside hunk\n"
+            "+++ another line inside hunk\n"
+            "diff --git a/bar.swift b/bar.swift\n"
+            "--- a/bar.swift\n"
+            "+++ b/bar.swift\n"
+        )
+        lines = harness._extract_diff_hunk_lines(raw)
+        self.assertEqual(
+            lines,
+            [
+                "@@ -1,2 +1,2 @@ func demo()",
+                "--- comment inside hunk",
+                "+++ another line inside hunk",
+            ],
+        )
+
+    def test_collect_changed_diff_hunks_tracked_mode_only_and_git_error(self) -> None:
+        target = "app/Sources/TermVaultCore/AppModel.swift"
+        with tempfile.TemporaryDirectory(prefix="tv-mode.") as td:
+            repo = Path(td)
+            file_path = repo / target
+            file_path.parent.mkdir(parents=True)
+            file_path.write_text("GhosttyBridge.focusTerminal(id: \"1\")\n", encoding="utf-8")
+
+            def fake_mode_only(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if cmd[:3] == ["git", "ls-files", "--error-unmatch"]:
+                    return mock.Mock(returncode=0, stdout=target, stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(harness.subprocess, "run", side_effect=fake_mode_only):
+                hunks = harness.collect_changed_diff_hunks([target], base_ref="", repo_root=repo)
+            self.assertEqual(hunks[target], "")
+            self.assertFalse(harness.select_e2e_suite([target], diff_text_by_file=hunks)["needs_live_l3"])
+
+            def fake_git_err(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if cmd[:3] == ["git", "ls-files", "--error-unmatch"]:
+                    return mock.Mock(returncode=0, stdout=target, stderr="")
+                return mock.Mock(returncode=128, stdout="", stderr="fatal: bad object")
+
+            with mock.patch.object(harness.subprocess, "run", side_effect=fake_git_err):
+                err_hunks = harness.collect_changed_diff_hunks([target], base_ref="main", repo_root=repo)
+            self.assertIsNone(err_hunks[target])
+            err_res = harness.select_e2e_suite([target], diff_text_by_file=err_hunks)
+            self.assertTrue(err_res["needs_live_l3"])
+            self.assertTrue(any("git diff 失败" in r for r in err_res["live_l3_reasons"]))
+
+    def test_collect_changed_diff_hunks_reads_untracked_file(self) -> None:
+        target = "app/Sources/TermVaultCore/AppModel.swift"
+        with tempfile.TemporaryDirectory(prefix="tv-hunk.") as td:
+            repo = Path(td)
+            file_path = repo / target
+            file_path.parent.mkdir(parents=True)
+            file_path.write_text("GhosttyBridge.focusTerminal(id: \"1\")\n", encoding="utf-8")
+
+            def fake_untracked(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if cmd[:3] == ["git", "ls-files", "--error-unmatch"]:
+                    return mock.Mock(returncode=1, stdout="", stderr="not tracked")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(harness.subprocess, "run", side_effect=fake_untracked):
+                hunks = harness.collect_changed_diff_hunks([target], base_ref="", repo_root=repo)
+        self.assertIsNotNone(hunks[target])
+        self.assertIn("GhosttyBridge", hunks[target] or "")
+
+    def test_cmd_select_suite_text_and_json_output(self) -> None:
+        files = ["app/Resources/Info.plist"]
+        args_json = argparse.Namespace(base="main", files=files, format="json", no_diff_hunks=False)
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            rc = harness.cmd_select_suite(args_json)
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf_json.getvalue())
+        self.assertTrue(payload["needs_live_l3"])
+        self.assertEqual(payload["live_l3_scopes"], ["install_tcc"])
+        self.assertEqual(payload["live_l3_command"], "make e2e-l3-live")
+        self.assertTrue(payload["manual_checks"])
+
+        args_text = argparse.Namespace(base="main", files=files, format="text", no_diff_hunks=False)
+        buf_text = io.StringIO()
+        with redirect_stdout(buf_text):
+            rc = harness.cmd_select_suite(args_text)
+        self.assertEqual(rc, 0)
+        out = buf_text.getvalue()
+        self.assertIn("NEEDS_LIVE_L3=true", out)
+        self.assertIn("LIVE_L3_SCOPES=install_tcc", out)
+        self.assertIn("LIVE_L3_MATCHED_FILES=app/Resources/Info.plist", out)
+        self.assertIn("LIVE_L3_COMMAND=make e2e-l3-live", out)
+        self.assertIn("LIVE_L3_REASON=", out)
+        self.assertIn("MANUAL_CHECK=", out)
+
+
+class TestProjectShortcutsAndLiveScript(unittest.TestCase):
+    def test_run_live_l3_script_exists_executable_and_help(self) -> None:
+        script = E2E_DIR.parent / "scripts" / "run-live-l3.sh"
+        self.assertTrue(script.is_file(), "scripts/run-live-l3.sh must exist")
+        self.assertTrue(os.access(script, os.X_OK), "scripts/run-live-l3.sh must be executable")
+        syn = subprocess.run(["bash", "-n", str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+        hlp = subprocess.run(["bash", str(script), "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(hlp.returncode, 0, hlp.stderr)
+        self.assertIn("--check-only", hlp.stdout)
+        self.assertIn("--yes", hlp.stdout)
+        self.assertIn("--build-verify", hlp.stdout)
+
+        missing_base = subprocess.run(["bash", str(script), "--base"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(missing_base.returncode, 2)
+        unknown_flag = subprocess.run(["bash", str(script), "--bogus"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(unknown_flag.returncode, 2)
+
+    def test_orca_yaml_commands_valid_and_unique(self) -> None:
+        orca_yaml = E2E_DIR.parent / "orca.yaml"
+        self.assertTrue(orca_yaml.is_file(), "orca.yaml must exist")
+        lines = orca_yaml.read_text(encoding="utf-8").splitlines()
+
+        section = ""
+        setup_cmd = ""
+        commands: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        for raw in lines:
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            stripped = raw.strip()
+            if indent == 0 and stripped.endswith(":"):
+                section = stripped[:-1].strip()
+                current = None
+                continue
+            if section == "scripts" and stripped.startswith("setup:"):
+                setup_cmd = stripped.split(":", 1)[1].strip().strip("\"'")
+            elif section == "commands":
+                if stripped.startswith("- "):
+                    current = {}
+                    commands.append(current)
+                    rest = stripped[2:].strip()
+                    if ":" in rest:
+                        k, v = rest.split(":", 1)
+                        current[k.strip()] = v.strip().strip("\"'")
+                elif current is not None and ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    current[k.strip()] = v.strip().strip("\"'")
+
+        self.assertTrue(setup_cmd, "orca.yaml must keep scripts.setup")
+        self.assertGreaterEqual(len(commands), 3, "orca.yaml must define project shortcut commands")
+        seen_names: set[str] = set()
+        for entry in commands:
+            name = entry.get("name", "").strip()
+            cmd = entry.get("command", "").strip()
+            self.assertTrue(name, f"missing command name: {entry}")
+            self.assertTrue(cmd, f"missing command value: {entry}")
+            self.assertNotIn(name, seen_names, f"duplicate command name: {name}")
+            seen_names.add(name)
+        self.assertTrue(any("run-live-l3.sh" in c["command"] for c in commands))
+        self.assertTrue(any("--check-only" in c["command"] for c in commands))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,2 +1,16 @@
 scripts:
   setup: ./scripts/worktree-setup.sh
+
+commands:
+  - name: "真机 L3 测试 (Ghostty)"
+    command: "bash ./scripts/run-live-l3.sh"
+    description: "一键运行真机前台 L3（真实 Ghostty 窗口 + 自动暂停并恢复正式版）"
+  - name: "检测真机测试盲区"
+    command: "bash ./scripts/run-live-l3.sh --check-only"
+    description: "检查当前分支 diff 是否命中模拟测不到的真机盲区及运行环境"
+  - name: "后台 L2 模拟 HUD 测试"
+    command: "make e2e-l2-bg-hud"
+    description: "零抢屏后台运行模拟终端 HUD 套件（L2b）"
+  - name: "正式版运行态诊断"
+    command: "make diag-runtime"
+    description: "只读脱敏检查 /Applications/TermVault.app 运行状态与 TCC 权限"

@@ -1034,6 +1034,87 @@ class TestAutoSuiteAndDryRun(unittest.TestCase):
         self.assertIn("a\\|b c", md)
         self.assertIn("key=direct-ax\\|1", md)
 
+    def test_dry_run_auto_propagates_live_l3_metadata(self) -> None:
+        route = {
+            "suite": "terminal_hud",
+            "l2_suite": "terminal_hud",
+            "estimated_minutes": 4,
+            "matched_files": ["app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift"],
+            "reasons": ["touches terminal detection"],
+            "needs_live_l3": True,
+            "live_l3_scopes": ["ghostty_hud"],
+            "live_l3_matched_files": ["app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift"],
+            "live_l3_reasons": ["app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift: 真实 Ghostty AppleScript 路径"],
+            "live_l3_command": "make e2e-l3-live",
+            "manual_checks": [],
+        }
+        with (
+            mock.patch.object(
+                orca_l3.harness,
+                "collect_changed_files",
+                return_value=["app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift"],
+            ),
+            mock.patch.object(orca_l3.harness, "collect_changed_diff_hunks", return_value={}),
+            mock.patch.object(orca_l3.harness, "select_e2e_suite", return_value=route) as mock_select,
+        ):
+            rc, payload = orca_l3.run_cli_plan(suite="auto", base_ref="main", dry_run=True, allow_locked_defer=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["status"], "DRY_RUN")
+        self.assertTrue(payload["needs_live_l3"])
+        self.assertEqual(payload["route"]["live_l3_reasons"], route["live_l3_reasons"])
+        mock_select.assert_called_once()
+
+    def test_render_markdown_includes_live_l3_recommendation(self) -> None:
+        md = orca_l3._render_markdown(
+            {
+                "status": "PASS",
+                "suite": "terminal_hud",
+                "route": {
+                    "needs_live_l3": True,
+                    "live_l3_scopes": ["ghostty_hud", "install_tcc"],
+                    "live_l3_command": "make e2e-l3-live",
+                    "live_l3_reasons": ["app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift: 真实 Ghostty 路径"],
+                    "manual_checks": ["安装后运行 make diag-runtime 核对 TCC 状态"],
+                },
+                "sections": [],
+            }
+        )
+        self.assertIn("## Real-Machine L3 Recommendation", md)
+        self.assertIn("`ghostty_hud, install_tcc`", md)
+        self.assertIn("`make e2e-l3-live`", md)
+        self.assertIn("真实 Ghostty 路径", md)
+        self.assertIn("安装后运行 make diag-runtime 核对 TCC 状态", md)
+
+    def test_auto_suite_none_still_preserves_needs_live_l3_true(self) -> None:
+        route = {
+            "suite": "none",
+            "l2_suite": "none",
+            "estimated_minutes": 0,
+            "matched_files": [],
+            "reasons": ["no UI files"],
+            "needs_live_l3": True,
+            "live_l3_scopes": ["live_harness"],
+            "live_l3_matched_files": ["scripts/run-live-l3.sh"],
+            "live_l3_reasons": ["scripts/run-live-l3.sh: 真机 L3 一键执行脚本变更"],
+            "live_l3_command": "make e2e-l3-live",
+            "manual_checks": [],
+        }
+        with (
+            mock.patch.object(orca_l3.harness, "collect_changed_files", return_value=["scripts/run-live-l3.sh"]),
+            mock.patch.object(orca_l3.harness, "collect_changed_diff_hunks", return_value={}),
+            mock.patch.object(orca_l3.harness, "select_e2e_suite", return_value=route),
+        ):
+            rc, payload = orca_l3.run_cli_plan(suite="auto", base_ref="main", dry_run=False, allow_locked_defer=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["status"], "SKIPPED_NONE")
+        self.assertTrue(payload["needs_live_l3"])
+
+    def test_explicit_suite_dry_run_reports_needs_live_l3_none(self) -> None:
+        rc, payload = orca_l3.run_cli_plan(suite="terminal_hud", base_ref="main", dry_run=True, allow_locked_defer=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["status"], "DRY_RUN")
+        self.assertIsNone(payload["needs_live_l3"])
+
 
 if __name__ == "__main__":
     unittest.main()

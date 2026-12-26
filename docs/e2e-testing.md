@@ -1,14 +1,37 @@
-# 隔离式 E2E 与 Codex Computer Use 测试指南
+# 隔离式 E2E 与真机 L3 测试指南
 
-本文档说明 TermVault 的三层测试体系、6 层安全隔离机制，以及如何在 T3 Code 会话内由 AGY 开发完成后直接委托 Codex 执行 macOS 桌面端到端（Computer Use）测试并持续沉淀回归用例。
+本文档说明 TermVault 重构后的三层测试体系（**L1 单元门禁 / L2 全自动零打扰 E2E [L2a + L2b] / L3 真机前台验收**）、6 层安全隔离机制、Diff 真机盲区自动检测与测前确认流程，以及如何通过项目快捷指令一键运行真机测试。
 
 ## 三层测试金字塔
 
-| 层级 | 命令 / 入口 | 依赖 | 作用 |
-| --- | --- | --- | --- |
-| **L1 单元门禁** | `make check` | Go / Swift / shell | CI 必跑。覆盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`（含 `tv-e2e-fixture`）与 `swift test`（含 `TTYInspector` UTF-8 回归、隔离环境变量与 `UIHelpersTests`）。 |
-| **L2 无头回环集成** | `make test-e2e-headless` | macOS Heimdal `kdc`/`kadmin`、Go、Python 3 | 零 GUI、零 TCC。自动在临时目录生成合成 KDBX 4.0（含 `kinit`、`ecs`、TOTP 条目 `bastion-totp`、Ed25519 SSH 密钥 `deploy-ed25519` 与回收站条目 `archived-host`）、启动动态端口回环 KDC 与 Go SSH Server、通过 PTY 验证真实 `kinit` / `ssh` / `direct_ssh_remote_kinit` 密码认证，并用 `vaultcore` JSON-RPC 校验解锁、注入计划、TOTP 生成、SSH 公钥与回收站隔离。 |
-| **L3 桌面真机 E2E** | [`e2e/ORCA_L3_PROTOCOL.md`](../e2e/ORCA_L3_PROTOCOL.md) + `e2e/orca_l3.py`（默认 `--terminal-backend simulated`，兼容 `--terminal-backend ghostty` 与 [`e2e/CODEX_TEST_PROMPT.md`](../e2e/CODEX_TEST_PROMPT.md)） | 解锁状态的 macOS 会话、`tmux`、Orca `orca computer`（默认模拟终端零 Ghostty 窗口、零焦点抢占） | 双套件隔离执行：**`app_window`（12 条 `cua_window` 用例）** 覆盖主窗口全部功能与子弹窗；**`terminal_hud`（5 条 `cua_required` + 1 条 `cua_optional` 用例）** 覆盖后台密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出、防明文误输以及直连远端 `kinit` 提示识别。 |
+| 层级 | 命令 / 入口 | 依赖 | 是否抢前台 | 作用与执行策略 |
+| --- | --- | --- | :---: | --- |
+| **L1 单元门禁** | `make check` | Go / Swift / shell | 否 | CI 必跑。覆盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`（含 `tv-e2e-fixture`）、`swift test` 与 `test-e2e-unit`。 |
+| **L2a 无头回环集成** | `make e2e-l2-headless`（兼容 `make test-e2e-headless`） | macOS Heimdal `kdc`/`kadmin`、Go、Python 3 | 否 | 零 GUI、零 TCC、锁屏/无头 CI 可跑。生成合成 KDBX 4.0、启动动态端口回环 KDC 与 Go SSH Server、通过 PTY 验证真实 `kinit` / `ssh` / `direct_ssh_remote_kinit` 并校验 `vaultcore` JSON-RPC。 |
+| **L2b 后台静默模拟 GUI** | `make e2e-l2-bg-hud` / `make e2e-l2-bg-auto`（兼容 `e2e-orca-hud` / `e2e-orca-auto`）+ [`e2e/ORCA_L3_PROTOCOL.md`](../e2e/ORCA_L3_PROTOCOL.md) | 已解锁 macOS 会话、`tmux`、Orca `orca computer` | **否（`layer=-1`）** | 开发内循环全自动静默执行（不弹确认卡片；锁屏记 `L2_DEFERRED_LOCKED`）：**`app_window`（12 条 `cua_window`）** 覆盖主窗口全部功能与子弹窗；**`terminal_hud`（5 条 `cua_required`，默认 `--terminal-backend simulated`）** 通过 `pty-host` 覆盖后台密码框自动弹窗、直写注入、主窗隐藏与防明文误输。 |
+| **L3 真机前台验收** | `make e2e-l3-live` / `bash scripts/run-live-l3.sh` / `/tv-live-e2e` / `orca.yaml` 项目快捷指令 | 已解锁 macOS 会话、真实 Ghostty、Automation/AX TCC | **会（短暂前台）** | **专留给 L2b 模拟盲区**：真实 Ghostty AppleScript `osascript`、AX 屏尾读取、Carbon 全局热键、真实 `.floating`/`.modalPanel` 焦点交还及正式版避让恢复（`--terminal-backend ghostty --manage-prod-app`）。仅在 **diff 命中盲区且用户通过 `ask_question` 卡片确认**，或人工点击快捷指令时运行。 |
+
+## Diff 真机盲区自动检测与测前确认
+
+`make e2e-select-suite`（`python3 -B e2e/harness.py select-suite`）会同时计算：
+
+1. **L2b 最小必要套件**（`suite` / `l2_suite`：`none` / `terminal_hud` / `app_window` / `all`）。
+2. **L3 真机盲区**（`needs_live_l3`、`live_l3_scopes`、`live_l3_matched_files`、`live_l3_reasons`、`manual_checks`）：
+   - **`ghostty_hud`**：`GhosttyBridge.swift`、`TerminalAccessibilityReader.swift`、`HotKeyManager.swift`、`TerminalPromptWatcher.swift`、`E2ERuntimeConfig.swift`，以及 `AppModel.swift` / `SequenceExecutor.swift` / `TTYInspector.swift` 中触及真实 Ghostty/AX/前台/热键/焦点交还的 diff hunk。
+   - **`panel_focus`**：`QuickAccessPanel.swift`、`SSHAuthSheet.swift`、`TermVaultApp.swift`，以及 `AppModel.swift` / `AccessibleControls.swift` / `QuickAccessView.swift` / `MainVaultView.swift` 中触及激活策略、窗口层级或前置激活的 hunk。
+   - **`install_tcc`**：`app/Resources/Info.plist`、`scripts/package-app.sh`、`scripts/install.sh`、`Identifiers.swift`、`BiometricKeyStore.swift` 与 `AppModel.swift` 中触及 `bioStore` 的 hunk（附带 `manual_checks` 人工核对提示）。
+   - **`live_harness`**：`scripts/run-live-l3.sh` 及 `e2e/harness.py` / `e2e/orca_l3.py` / `e2e/cases/catalog.json` 中触及 Ghostty / `osascript` / 正式版避让恢复逻辑的 hunk。
+   - 纯 Go `core/` 业务、普通表单/样式/文案、单测与 `*.md` 文档均返回 `needs_live_l3=false`，日常迭代零弹窗打扰。
+
+当 L1 + L2 跑绿后若 `needs_live_l3=true`，Agent 必须先列出命中的盲区文件、原因与前台影响，并通过 `ask_question` 弹出确认卡片由用户决定立即运行 `bash scripts/run-live-l3.sh --yes`、延后（`L3_LIVE_DEFERRED_BY_USER`）或仅输出人工冒烟清单。
+
+## 项目快捷指令（一键人工触发真机测试）
+
+仓库在三个入口均提供指向 [`scripts/run-live-l3.sh`](../scripts/run-live-l3.sh) 的一键快捷指令：
+
+- **Orca UI 点击式快捷指令（[`orca.yaml`](../orca.yaml) `commands:`）**：信任审批一次后可在 Orca 界面一键点击「真机 L3 测试 (Ghostty)」、「检测真机测试盲区」、「后台 L2 模拟 HUD 测试」与「正式版运行态诊断」。
+- **对话斜杠指令**：`/tv-live-e2e`（[`.agents/skills/tv-live-e2e/SKILL.md`](../.agents/skills/tv-live-e2e/SKILL.md)）或 `/tv-e2e live`。
+- **终端命令**：`make e2e-l3-live`（等价于 `bash scripts/run-live-l3.sh`，含 3 秒倒计时提示；跳过倒计时或追加打包校验请直接调用 `bash scripts/run-live-l3.sh --yes` / `--build-verify`）、`make e2e-l3-check`（只读盲区与环境预检，零抢屏、不清理沙盒）。
 
 ## 6 层安全隔离机制
 
@@ -34,7 +57,7 @@
 
 1. **先补 L1 单测**：在 `app/Tests/TermVaultAppTests/` 或 `core/` 下用 Red → Green 方式覆盖根因。
 2. **注册声明式 E2E 用例**：编辑 [`e2e/cases/catalog.json`](../e2e/cases/catalog.json)，按所属 `suite`（`app_window` 或 `terminal_hud`）和 `tier`（`cua_window` / `cua_required` / `cua_optional`）新增条目，使用 RFC 2606 域名、`alice`/`bob`/`deploy` 占位名与公开 RFC 6238 测试向量 `JBSWY3DPEHPK3PXP`。
-3. **验证并随 PR 提交**：跑通 `make check`、`make test-e2e-headless` 与 Codex L3 实测后，随功能或修复 PR 一并合并。
+3. **验证并随 PR 提交**：跑通 `make check`、`make e2e-l2-headless` 与 L2b 后台静默模拟验收（命中真机盲区时经确认补跑 L3 真机验收）后，随功能或修复 PR 一并合并。
 
 ## 常用命令
 
@@ -42,16 +65,20 @@
 # L1 门禁（CI 同步）
 make check
 
-# L2 无头回环集成测试
-make test-e2e-headless
+# L2a 无头回环集成测试
+make e2e-l2-headless
 
-# L3 预检、套件路由与 Orca 后台无打扰执行
+# L2b 预检、套件/真机盲区路由与 Orca 后台无打扰执行
 make e2e-preflight
 make e2e-select-suite
 make e2e-orca-check
 make e2e-orca-dryrun
-make e2e-orca-hud
-make e2e-orca-auto
+make e2e-l2-bg-hud
+make e2e-l2-bg-auto
+
+# L3 真机盲区预检（零抢屏）与一键真机前台验收
+make e2e-l3-check
+make e2e-l3-live
 
 # 检查 macOS 会话是否解锁（退出码 4 表示锁屏）
 python3 -B e2e/harness.py check-screen

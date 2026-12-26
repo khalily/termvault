@@ -3285,19 +3285,368 @@ def collect_changed_files(base_ref: str = "main", repo_root: Path = REPO_ROOT) -
     return sorted(collected)
 
 
-def select_e2e_suite(changed_files: Iterable[str]) -> Dict[str, Any]:
-    """Map changed repository paths to the minimal required L3 E2E suite."""
+LIVE_L3_SCOPE_ORDER: Tuple[str, ...] = (
+    "ghostty_hud",
+    "panel_focus",
+    "install_tcc",
+    "live_harness",
+)
+
+LIVE_L3_ALWAYS_RULES: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {
+    "app/Sources/TermVaultCore/Terminal/GhosttyBridge.swift": (
+        "ghostty_hud",
+        "真实 Ghostty AppleScript / Automation 权限与 focused terminal 路径（L2b 模拟终端不覆盖）",
+        (),
+    ),
+    "app/Sources/TermVaultCore/Terminal/TerminalAccessibilityReader.swift": (
+        "ghostty_hud",
+        "真实 AXUIElement 屏幕尾部文本读取与辅助功能权限探测（L2b 模拟终端不覆盖）",
+        (),
+    ),
+    "app/Sources/TermVaultCore/Terminal/HotKeyManager.swift": (
+        "ghostty_hud",
+        "Carbon 全局热键注册与回调（L2b 禁用全局热键）",
+        (),
+    ),
+    "app/Sources/TermVaultCore/Terminal/TerminalPromptWatcher.swift": (
+        "ghostty_hud",
+        "真实前台终端监听与提示防抖触发路径（需核验真实 Ghostty 前台切换）",
+        (),
+    ),
+    "app/Sources/TermVaultCore/CoreBridge/E2ERuntimeConfig.swift": (
+        "ghostty_hud",
+        "E2E/正式版行为隔离栅栏（需确认正式版与真机行为不受影响）",
+        (),
+    ),
+    "app/Sources/TermVaultCore/UI/QuickAccessPanel.swift": (
+        "panel_focus",
+        "真实 .floating 窗口层级、NSApp.activate 与焦点交还（L2b 使用 layer=-1 后台模式）",
+        (),
+    ),
+    "app/Sources/TermVaultCore/UI/SSHAuthSheet.swift": (
+        "panel_focus",
+        "真实 .modalPanel 签名授权弹窗前置与焦点恢复（L2b 使用 layer=-1 后台模式）",
+        (),
+    ),
+    "app/Sources/TermVaultApp/TermVaultApp.swift": (
+        "panel_focus",
+        "应用激活策略（.regular/.accessory）、Dock 表现与主窗口前台展示",
+        (),
+    ),
+    "app/Resources/Info.plist": (
+        "install_tcc",
+        "Bundle 元数据、LSUIElement 与系统权限描述声明",
+        ("安装正式版后运行 make diag-runtime 核对 Bundle/TCC 状态",),
+    ),
+    "scripts/package-app.sh": (
+        "install_tcc",
+        "正式版应用打包与代码签名流程",
+        ("执行 TERMVAULT_SIGN_IDENTITY=- make build 或 make install 后核验签名与启动",),
+    ),
+    "scripts/install.sh": (
+        "install_tcc",
+        "正式版 /Applications/TermVault.app 安装与 LaunchAgent 重启流程",
+        ("安装后运行 make diag-runtime 核对常驻进程与 TCC 权限",),
+    ),
+    "app/Sources/TermVaultCore/CoreBridge/Identifiers.swift": (
+        "install_tcc",
+        "Bundle ID / Keychain / LaunchAgent 统一标识源",
+        ("核对 Keychain、LaunchAgent 与 TCC 标识一致性",),
+    ),
+    "app/Sources/TermVaultCore/Security/BiometricKeyStore.swift": (
+        "install_tcc",
+        "真实 Keychain 与 Touch ID（LAContext）鉴权策略（L2b 跳过物理 Touch ID）",
+        ("人工核验物理 Touch ID 启用/解锁/重启复用流程",),
+    ),
+    "scripts/run-live-l3.sh": (
+        "live_harness",
+        "真机 L3 一键执行脚本变更",
+        (),
+    ),
+}
+
+_PANEL_FOCUS_RE = re.compile(
+    r"(\bWindowBackgroundOrderer\b|\bBackgroundOrderingView\b|\benforceBackgroundLevel\b|"
+    r"\borderBackIfNeeded\b|\borderBack\b|NSApp\.activate|\bmakeKeyAndOrderFront\b|"
+    r"\borderFrontRegardless\b|\.floating\b|\.modalPanel\b|\bbackgroundWindowLevel\b|\bwindow\.level\b)"
+)
+_LIVE_HARNESS_RE = re.compile(
+    r"(?:ghostty|osascript|_pause_prod_app|_resume_prod_app|manage_prod_app|"
+    r"terminal_backend|direct_ssh_remote_kinit|direct_ghostty_kinit)",
+    re.IGNORECASE,
+)
+
+LIVE_L3_HUNK_RULES: Dict[str, Tuple[Tuple[str, re.Pattern[str], str, Tuple[str, ...]], ...]] = {
+    "app/Sources/TermVaultCore/AppModel.swift": (
+        (
+            "ghostty_hud",
+            re.compile(
+                r"\b(GhosttyBridge|NSWorkspace|frontmostApplication|reactivateApp|"
+                r"toggleQuickAccessHUD|hotKey|HotKeyManager|E2ERuntimeConfig|e2eConfig|"
+                r"allowsDirectInjection|performQuickAccessPrimaryAction|yieldActivation|"
+                r"restoreMainWindowIfParked|restoreParkedWindowsFront)\b"
+            ),
+            "AppModel 触及真实 Ghostty / 前台应用 / 热键 / 焦点交还路径",
+            (),
+        ),
+        (
+            "panel_focus",
+            re.compile(r"\bsetActivationPolicy\b"),
+            "AppModel 触及应用激活策略切换（.regular/.accessory）",
+            (),
+        ),
+        (
+            "install_tcc",
+            re.compile(
+                r"\b(bioStore|unlockWithTouchID|approveActiveSSHAuthWithTouchID|"
+                r"enableTouchIDForCurrentSession|disableTouchID)\b"
+            ),
+            "AppModel 触及 Touch ID / BiometricKeyStore 集成",
+            ("人工核验物理 Touch ID 启用与解锁流程",),
+        ),
+    ),
+    "app/Sources/TermVaultCore/Terminal/SequenceExecutor.swift": (
+        (
+            "ghostty_hud",
+            re.compile(r"\b(liveGhostty|GhosttyBridge)\b"),
+            "SequenceExecutor 触及真实 Ghostty AppleScript 注入分支",
+            (),
+        ),
+    ),
+    "app/Sources/TermVaultCore/Terminal/TTYInspector.swift": (
+        (
+            "ghostty_hud",
+            re.compile(
+                r"\b(TerminalAccessibilityReader|readAXFocusedTerminalTail|GhosttyBridge|"
+                r"focusedGhostty|inspectFrontmostTerminalForHUD|resolveDetectedAXRemotePrompt|"
+                r"evaluateDirectRemoteFallback|isSecureInputActiveForPID|secureInputOwnerPID)\b"
+            ),
+            "TTYInspector 触及真实 AX / Ghostty 前台终端探测",
+            (),
+        ),
+    ),
+    "app/Sources/TermVaultCore/UI/AccessibleControls.swift": (
+        ("panel_focus", _PANEL_FOCUS_RE, "UI 控件/视图触及窗口层级或前台激活控制", ()),
+    ),
+    "app/Sources/TermVaultCore/UI/QuickAccessView.swift": (
+        ("panel_focus", _PANEL_FOCUS_RE, "UI 控件/视图触及窗口层级或前台激活控制", ()),
+    ),
+    "app/Sources/TermVaultCore/UI/MainVaultView.swift": (
+        ("panel_focus", _PANEL_FOCUS_RE, "UI 控件/视图触及窗口层级或前台激活控制", ()),
+    ),
+    "e2e/harness.py": (
+        ("live_harness", _LIVE_HARNESS_RE, "E2E 编排器/用例目录触及真机 Ghostty 驱动或正式版避让逻辑", ()),
+    ),
+    "e2e/orca_l3.py": (
+        ("live_harness", _LIVE_HARNESS_RE, "E2E 编排器/用例目录触及真机 Ghostty 驱动或正式版避让逻辑", ()),
+    ),
+    "e2e/cases/catalog.json": (
+        ("live_harness", _LIVE_HARNESS_RE, "E2E 编排器/用例目录触及真机 Ghostty 驱动或正式版避让逻辑", ()),
+    ),
+}
+
+LIVE_L3_CONSERVATIVE_FALLBACK_FILES: set[str] = {
+    "app/Sources/TermVaultCore/AppModel.swift",
+    "app/Sources/TermVaultCore/Terminal/SequenceExecutor.swift",
+    "app/Sources/TermVaultCore/Terminal/TTYInspector.swift",
+}
+
+
+def _normalize_repo_rel_path(raw: str) -> str:
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _extract_diff_hunk_lines(diff_text: str) -> List[str]:
+    lines: List[str] = []
+    in_hunk = False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            lines.append(line)
+        elif in_hunk and (line.startswith("+") or line.startswith("-")):
+            lines.append(line)
+    return lines
+
+
+def collect_changed_diff_hunks(
+    changed_files: Iterable[str],
+    base_ref: str = "main",
+    repo_root: Path = REPO_ROOT,
+    max_bytes_per_file: int = 512 * 1024,
+) -> Dict[str, Optional[str]]:
+    """Collect hunk headers and added/removed lines for mixed files that use hunk-aware live L3 rules."""
+    targets = sorted(
+        {
+            norm
+            for raw in changed_files
+            if (norm := _normalize_repo_rel_path(raw)) in LIVE_L3_HUNK_RULES
+        }
+    )
+    if not targets:
+        return {}
+
+    hunks_by_file: Dict[str, Optional[str]] = {}
+    root_resolved = repo_root.resolve()
+    diff_specs: List[List[str]] = []
+    if base_ref:
+        diff_specs.append(["diff", "-U0", "--no-color", "--no-ext-diff", f"{base_ref}...HEAD", "--"])
+    diff_specs.append(["diff", "-U0", "--no-color", "--no-ext-diff", "--cached", "--"])
+    diff_specs.append(["diff", "-U0", "--no-color", "--no-ext-diff", "--"])
+
+    for rel_path in targets:
+        collected_lines: List[str] = []
+        had_success = False
+        had_error = False
+        for spec in diff_specs:
+            try:
+                res = subprocess.run(
+                    ["git", *spec, rel_path],
+                    cwd=str(repo_root),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                had_error = True
+                continue
+            if res.returncode == 0:
+                had_success = True
+                if res.stdout:
+                    collected_lines.extend(_extract_diff_hunk_lines(res.stdout))
+            else:
+                had_error = True
+
+        if collected_lines:
+            hunks_by_file[rel_path] = "\n".join(collected_lines)[:max_bytes_per_file]
+            continue
+
+        try:
+            ls_res = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "--", rel_path],
+                cwd=str(repo_root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            is_tracked = ls_res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            hunks_by_file[rel_path] = None
+            continue
+
+        if is_tracked:
+            hunks_by_file[rel_path] = None if (had_error and not had_success) else ""
+            continue
+
+        candidate = (repo_root / rel_path).resolve()
+        try:
+            in_repo = candidate.is_relative_to(root_resolved)
+        except ValueError:
+            in_repo = False
+        if in_repo and candidate.is_file():
+            try:
+                with candidate.open("rb") as fh:
+                    raw = fh.read(max_bytes_per_file)
+                hunks_by_file[rel_path] = raw.decode("utf-8", errors="replace")
+            except OSError:
+                hunks_by_file[rel_path] = None
+        else:
+            hunks_by_file[rel_path] = None if had_error else ""
+
+    return hunks_by_file
+
+
+def _evaluate_live_l3_gaps(
+    norm_files: Iterable[str],
+    diff_text_by_file: Optional[Dict[str, Optional[str]]],
+) -> Dict[str, Any]:
+    scopes: set[str] = set()
+    matched_files: set[str] = set()
+    reasons: List[str] = []
+    manual_checks: List[str] = []
+
+    def _add_reason(path: str, reason: str) -> None:
+        item = f"{path}: {reason}"
+        if item not in reasons:
+            reasons.append(item)
+
+    def _add_manual_checks(checks: Tuple[str, ...]) -> None:
+        for chk in checks:
+            if chk and chk not in manual_checks:
+                manual_checks.append(chk)
+
+    for norm in sorted(set(norm_files)):
+        if not norm or norm.endswith(".md"):
+            continue
+        if norm in LIVE_L3_ALWAYS_RULES:
+            scope, reason, checks = LIVE_L3_ALWAYS_RULES[norm]
+            scopes.add(scope)
+            matched_files.add(norm)
+            _add_reason(norm, reason)
+            _add_manual_checks(checks)
+            continue
+        if norm in LIVE_L3_HUNK_RULES:
+            if diff_text_by_file is None:
+                if norm in LIVE_L3_CONSERVATIVE_FALLBACK_FILES:
+                    scopes.add("ghostty_hud")
+                    matched_files.add(norm)
+                    _add_reason(norm, "无 diff hunk 上下文，按核心集成路径保守建议真机验证")
+                continue
+            if norm in diff_text_by_file and diff_text_by_file[norm] is None:
+                fallback_scope = LIVE_L3_HUNK_RULES[norm][0][0]
+                scopes.add(fallback_scope)
+                matched_files.add(norm)
+                _add_reason(norm, "无法获取 diff hunk（git diff 失败），按集成路径保守建议真机验证")
+                continue
+            hunk_text = diff_text_by_file.get(norm) or ""
+            if not hunk_text:
+                continue
+            for scope, pattern, reason, checks in LIVE_L3_HUNK_RULES[norm]:
+                if pattern.search(hunk_text):
+                    scopes.add(scope)
+                    matched_files.add(norm)
+                    _add_reason(norm, reason)
+                    _add_manual_checks(checks)
+
+    ordered_scopes = [s for s in LIVE_L3_SCOPE_ORDER if s in scopes]
+    needs_live = bool(matched_files)
+    return {
+        "needs_live_l3": needs_live,
+        "live_l3_scopes": ordered_scopes,
+        "live_l3_matched_files": sorted(matched_files),
+        "live_l3_reasons": reasons,
+        "live_l3_command": "make e2e-l3-live" if needs_live else "",
+        "manual_checks": manual_checks,
+    }
+
+
+def select_e2e_suite(
+    changed_files: Iterable[str],
+    diff_text_by_file: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Map changed repository paths to the minimal required L2 E2E suite and live L3 blind spots."""
     all_hits: set[str] = set()
     terminal_hits: set[str] = set()
     window_hits: set[str] = set()
     reasons: List[str] = []
+    norm_files: List[str] = []
 
     for raw in changed_files:
-        norm = raw.strip().replace("\\", "/")
-        while norm.startswith("./"):
-            norm = norm[2:]
+        norm = _normalize_repo_rel_path(raw)
         if not norm or norm.endswith(".md"):
             continue
+        norm_files.append(norm)
 
         if (
             norm.startswith("e2e/")
@@ -3355,21 +3704,29 @@ def select_e2e_suite(changed_files: Iterable[str]) -> Dict[str, Any]:
         matched = []
         reasons.append("no UI, terminal, or E2E runtime files changed")
 
+    live_info = _evaluate_live_l3_gaps(norm_files, diff_text_by_file)
     return {
         "suite": suite,
+        "l2_suite": suite,
         "estimated_minutes": estimated_minutes,
         "matched_files": matched,
         "reasons": reasons,
+        **live_info,
     }
 
 
 def cmd_select_suite(args: argparse.Namespace) -> int:
     try:
         files = list(args.files) if args.files is not None else collect_changed_files(args.base)
+        diff_hunks: Optional[Dict[str, Optional[str]]]
+        if args.files is None and not getattr(args, "no_diff_hunks", False):
+            diff_hunks = collect_changed_diff_hunks(files, base_ref=args.base)
+        else:
+            diff_hunks = None
     except (OSError, RuntimeError, subprocess.SubprocessError) as err:
         sys.stderr.write(f"[select-suite] failed to determine changed files: {err}\n")
         return 1
-    result = select_e2e_suite(files)
+    result = select_e2e_suite(files, diff_text_by_file=diff_hunks)
     if args.format == "json":
         print(json.dumps(result, ensure_ascii=False))
     else:
@@ -3377,6 +3734,19 @@ def cmd_select_suite(args: argparse.Namespace) -> int:
         print(f"ESTIMATED_MINUTES={result['estimated_minutes']}")
         matched = ",".join(result["matched_files"]) if result["matched_files"] else "none"
         print(f"MATCHED_FILES={matched}")
+        print(f"NEEDS_LIVE_L3={'true' if result['needs_live_l3'] else 'false'}")
+        scopes = ",".join(result["live_l3_scopes"]) if result["live_l3_scopes"] else "none"
+        print(f"LIVE_L3_SCOPES={scopes}")
+        live_matched = (
+            ",".join(result["live_l3_matched_files"]) if result["live_l3_matched_files"] else "none"
+        )
+        print(f"LIVE_L3_MATCHED_FILES={live_matched}")
+        if result["needs_live_l3"]:
+            print(f"LIVE_L3_COMMAND={result['live_l3_command']}")
+            for reason in result["live_l3_reasons"]:
+                print(f"LIVE_L3_REASON={reason}")
+        for check in result["manual_checks"]:
+            print(f"MANUAL_CHECK={check}")
     return 0
 
 
@@ -3999,9 +4369,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_preflight.add_argument("--stale-seconds", type=float, default=1800.0, help="Idle age threshold before an unlocked sandbox with live PIDs is considered orphan")
     p_preflight.set_defaults(func=cmd_preflight)
 
-    p_select = sub.add_parser("select-suite", help="Select minimal L3 E2E suite from changed files")
+    p_select = sub.add_parser("select-suite", help="Select minimal L2 E2E suite and live L3 blind spots from changed files")
     p_select.add_argument("--base", default="main", help="Git base ref for diff (default: main)")
     p_select.add_argument("--files", nargs="*", default=None, help="Explicit file list instead of git diff")
+    p_select.add_argument("--no-diff-hunks", action="store_true", help="Skip git diff hunk inspection and use conservative fallback")
     p_select.add_argument("--format", choices=["text", "json"], default="text")
     p_select.set_defaults(func=cmd_select_suite)
 

@@ -4,7 +4,7 @@ CORE_DIR := $(ROOT_DIR)/core
 APP_DIR := $(ROOT_DIR)/app
 BUILD_DIR := $(ROOT_DIR)/build
 
-.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-unit test-e2e-headless e2e-preflight e2e-select-suite e2e-prepare e2e-cleanup e2e-orca-check e2e-orca-auto e2e-orca-hud e2e-orca-dryrun diag-runtime fmt lint check setup-hooks install clean
+.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-unit test-e2e-headless e2e-l2-headless e2e-l2-bg-hud e2e-l2-bg-auto e2e-l3-live e2e-l3-check e2e-preflight e2e-select-suite e2e-prepare e2e-cleanup e2e-orca-check e2e-orca-auto e2e-orca-hud e2e-orca-dryrun diag-runtime fmt lint check setup-hooks install clean
 
 all: build
 
@@ -43,6 +43,18 @@ test-e2e-unit:
 
 test-e2e-headless:
 	python3 -B "$(ROOT_DIR)/e2e/harness.py" headless
+
+e2e-l2-headless: test-e2e-headless
+
+e2e-l2-bg-hud: e2e-orca-hud
+
+e2e-l2-bg-auto: e2e-orca-auto
+
+e2e-l3-live:
+	bash "$(ROOT_DIR)/scripts/run-live-l3.sh"
+
+e2e-l3-check:
+	bash "$(ROOT_DIR)/scripts/run-live-l3.sh" --check-only
 
 e2e-preflight:
 	python3 -B "$(ROOT_DIR)/e2e/harness.py" preflight
