@@ -356,6 +356,80 @@ public final class AppModel: ObservableObject {
         refreshBackups()
     }
 
+    public func switchVault(to path: String) async {
+        if isUnlocked {
+            await lockVault()
+        }
+        updateVaultPath(path)
+        unlockError = nil
+        if FileManager.default.fileExists(atPath: path) {
+            coordinator.startMonitoring()
+        }
+    }
+
+    public func createVault(
+        at path: String,
+        password: String,
+        keyFilePath: String = "",
+        databaseName: String = "TermVault",
+        enableTouchID: Bool = false
+    ) async -> Bool {
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else {
+            unlockError = "请选择密码库保存路径"
+            return false
+        }
+        guard !password.isEmpty else {
+            unlockError = "请输入主密码"
+            return false
+        }
+        isBusy = true
+        unlockError = nil
+        defer { isBusy = false }
+
+        do {
+            let st = try await core.createVault(
+                path: cleanPath,
+                password: password,
+                keyFilePath: keyFilePath,
+                databaseName: databaseName
+            )
+            self.vaultPath = cleanPath
+            UserDefaults.standard.set(cleanPath, forKey: "tv.vaultPath")
+            self.keyFilePath = keyFilePath
+            UserDefaults.standard.set(keyFilePath, forKey: "tv.keyFilePath")
+            self.coordinator.updateVaultPath(cleanPath)
+            self.coordinator.startMonitoring()
+
+            self.status = st
+            self.activeMasterPassword = password
+            self.selectedSection = .all
+            self.selectedEntryID = nil
+            self.selectedSecret = nil
+            self.selectedPublicKey = nil
+            self.syncState = .synced(Date())
+            self.autoLock.recordActivity()
+
+            if enableTouchID {
+                do {
+                    try bioStore.saveMasterPassword(password)
+                    showToast("已创建并解锁密码库，已启用 Touch ID（\(bioStore.activeTier.rawValue)）")
+                } catch {
+                    showToast("密码库已创建，但 Touch ID 启用失败: \(error.localizedDescription)", isWarning: true)
+                }
+            } else {
+                showToast("已创建并解锁密码库")
+            }
+            await refreshEntries()
+            refreshBackups()
+            return true
+        } catch {
+            unlockError = error.localizedDescription
+            logger.error("Vault create failed path=\(cleanPath, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     public func updateKeyFilePath(_ path: String) {
         keyFilePath = path
         UserDefaults.standard.set(path, forKey: "tv.keyFilePath")

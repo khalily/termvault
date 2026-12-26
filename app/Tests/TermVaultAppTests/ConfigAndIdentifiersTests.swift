@@ -120,4 +120,43 @@ final class ConfigAndIdentifiersTests: XCTestCase {
         }
         XCTAssertFalse(AppModel.isHotKeyDisabled(env: [:]))
     }
+
+    func testResolveCreateDefaultVaultPathHandlesEnvICloudAndLocalFallback() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tv-create-default-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        // Env override always wins
+        XCTAssertEqual(
+            ICloudVaultCoordinator.resolveCreateDefaultVaultPath(
+                env: ["TERMVAULT_VAULT_PATH": "  /tmp/override/new.kdbx  "],
+                homeDir: tempRoot
+            ),
+            "/tmp/override/new.kdbx"
+        )
+
+        // Without iCloud directory -> Documents/TermVault/terminal.kdbx
+        XCTAssertEqual(
+            ICloudVaultCoordinator.resolveCreateDefaultVaultPath(env: [:], homeDir: tempRoot),
+            tempRoot.appendingPathComponent("Documents/TermVault/terminal.kdbx").path
+        )
+
+        // With iCloud directory -> Vault/terminal.kdbx inside CloudDocs
+        let iCloudDir = tempRoot.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        try fm.createDirectory(at: iCloudDir, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            ICloudVaultCoordinator.resolveCreateDefaultVaultPath(env: [:], homeDir: tempRoot),
+            iCloudDir.appendingPathComponent("Vault/terminal.kdbx").path
+        )
+    }
+
+    func testCreateVaultValidatorCases() {
+        XCTAssertNotNil(CreateVaultValidator.validate(path: "   ", password: "pw", confirmPassword: "pw", fileExists: false))
+        XCTAssertNotNil(CreateVaultValidator.validate(path: "/tmp/vault.txt", password: "pw", confirmPassword: "pw", fileExists: false))
+        XCTAssertNotNil(CreateVaultValidator.validate(path: "/tmp/vault.kdbx", password: "pw", confirmPassword: "pw", fileExists: true))
+        XCTAssertNotNil(CreateVaultValidator.validate(path: "/tmp/vault.kdbx", password: "", confirmPassword: "", fileExists: false))
+        XCTAssertNotNil(CreateVaultValidator.validate(path: "/tmp/vault.kdbx", password: "pw1", confirmPassword: "pw2", fileExists: false))
+        XCTAssertNil(CreateVaultValidator.validate(path: "/tmp/vault.KDBX", password: "pw", confirmPassword: "pw", fileExists: false))
+    }
 }

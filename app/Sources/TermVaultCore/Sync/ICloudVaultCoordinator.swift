@@ -52,6 +52,23 @@ public final class ICloudVaultCoordinator: NSObject, NSFilePresenter, @unchecked
             .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Vault/terminal.kdbx").path
     }
 
+    public static func resolveCreateDefaultVaultPath(
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileManager: FileManager = .default
+    ) -> String {
+        if let override = env["TERMVAULT_VAULT_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        let iCloudRoot = homeDir.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: iCloudRoot.path, isDirectory: &isDir), isDir.boolValue {
+            return iCloudRoot.appendingPathComponent("Vault/terminal.kdbx").path
+        }
+        return homeDir.appendingPathComponent("Documents/TermVault/terminal.kdbx").path
+    }
+
     public static func resolveInitialVaultPath(
         env: [String: String] = ProcessInfo.processInfo.environment,
         savedVaultPath: String?,

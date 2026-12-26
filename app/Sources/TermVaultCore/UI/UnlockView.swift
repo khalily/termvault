@@ -6,6 +6,7 @@ public struct UnlockView: View {
     @ObservedObject var model: AppModel
     @State private var password = ""
     @State private var enableTouchID = true
+    @State private var showCreateVaultSheet = false
     @FocusState private var fieldFocused: Bool
 
     public init(model: AppModel) {
@@ -38,14 +39,25 @@ public struct UnlockView: View {
             }
 
             if !FileManager.default.fileExists(atPath: model.vaultPath) {
-                VStack(spacing: 8) {
-                    Label("未找到 iCloud 加密库", systemImage: "icloud.slash")
+                VStack(spacing: 10) {
+                    Label("未找到密码库文件", systemImage: "icloud.slash")
                         .foregroundStyle(.orange)
                     Text(model.vaultPath)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
-                    Button("选择其他 .kdbx 文件…") {
-                        pickVaultFile()
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("新建密码库…") {
+                            showCreateVaultSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("unlock-create-vault")
+
+                        Button("选择已有 .kdbx 文件…") {
+                            pickVaultFile()
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("unlock-pick-vault")
                     }
                 }
                 .padding()
@@ -150,11 +162,28 @@ public struct UnlockView: View {
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: 320)
                     }
+
+                    HStack(spacing: 16) {
+                        Button("切换密码库…") {
+                            pickVaultFile()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        Button("新建密码库…") {
+                            showCreateVaultSheet = true
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    .padding(.top, 4)
                 }
             }
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(isPresented: $showCreateVaultSheet) {
+            CreateVaultSheet(model: model)
+        }
         .onAppear {
             fieldFocused = !model.touchIDConfigured
         }

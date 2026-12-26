@@ -278,6 +278,24 @@ public final class VaultCoreClient: @unchecked Sendable {
         return try await call("vault.open", params: Params(path: path, password: password, keyFilePath: keyFilePath))
     }
 
+    public func createVault(
+        path: String,
+        password: String,
+        keyFilePath: String = "",
+        databaseName: String = "TermVault"
+    ) async throws -> VaultStatus {
+        struct Params: Encodable {
+            let path: String
+            let password: String
+            let keyFilePath: String
+            let databaseName: String
+        }
+        return try await call(
+            "vault.create",
+            params: Params(path: path, password: password, keyFilePath: keyFilePath, databaseName: databaseName)
+        )
+    }
+
     public func lockVault() async throws -> VaultStatus {
         try await callEmpty("vault.lock")
     }

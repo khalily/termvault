@@ -1,11 +1,13 @@
 import AppKit
 import Carbon
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct SettingsView: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var accessibilityTrusted: Bool = TerminalAccessibilityReader.isTrusted()
+    @State private var showCreateVaultSheet = false
 
     public static let autoLockOptions: [AXPopUpOption<Int>] = [
         AXPopUpOption(title: "5 分钟", value: 5),
@@ -156,6 +158,17 @@ public struct SettingsView: View {
                         }
                     }
                     HStack {
+                        Button("新建密码库…") {
+                            showCreateVaultSheet = true
+                        }
+                        .accessibilityIdentifier("settings-create-vault")
+                        Button("切换密码库…") {
+                            pickVaultToSwitch()
+                        }
+                        .accessibilityIdentifier("settings-switch-vault")
+                        Spacer()
+                    }
+                    HStack {
                         Button("立即备份到 iCloud Vault/Backups") {
                             Task { await model.triggerICloudBackup() }
                         }
@@ -192,11 +205,28 @@ public struct SettingsView: View {
             }
             .padding(12)
         }
+        .sheet(isPresented: $showCreateVaultSheet) {
+            CreateVaultSheet(model: model) {
+                dismiss()
+            }
+        }
         .onAppear {
             accessibilityTrusted = TerminalAccessibilityReader.isTrusted()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             accessibilityTrusted = TerminalAccessibilityReader.isTrusted()
+        }
+    }
+
+    private func pickVaultToSwitch() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "kdbx") ?? .data]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                await model.switchVault(to: url.path)
+                dismiss()
+            }
         }
     }
 }
