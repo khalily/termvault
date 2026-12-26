@@ -428,6 +428,9 @@ def build_e2e_app(run_dir: Path, vaultcore_bin: Path, release: bool) -> Path:
     shutil.copy2(swift_bin, macos_dir / "TermVault")
     shutil.copy2(vaultcore_bin, helpers_dir / "vaultcore")
     shutil.copy2(APP_DIR / "Resources" / "Info.plist", app_bundle / "Contents" / "Info.plist")
+    icon_file = APP_DIR / "Resources" / "AppIcon.icns"
+    if icon_file.is_file():
+        shutil.copy2(icon_file, resources_dir / "AppIcon.icns")
     os.chmod(macos_dir / "TermVault", 0o755)
     os.chmod(helpers_dir / "vaultcore", 0o755)
 
