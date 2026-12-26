@@ -13,7 +13,9 @@
 5. **回车前必须核对弹窗目标**：终端 HUD 正向用例发送 `press-key --key Return` 前，先核验横幅文案与首位条目与 `e2e/cases/catalog.json` 一致；不一致则立即中止并保留脱敏日志。
 6. **结束必清理**：通过时运行 `cleanup --run-dir "$RUN_DIR"`；失败或中断时运行 `cleanup --run-dir "$RUN_DIR" --keep-logs`。
 
-## Run B：`terminal_hud` 后台一键执行（默认确定性脚本）
+## Run B：`terminal_hud` 后台一键执行（默认无打扰模拟终端）
+
+默认采用 **`--terminal-backend simulated`**：通过单线程本地 PTY 宿主（`e2e/harness.py pty-host` + `0600` Unix socket）跑通真实的 `TerminalPromptWatcher`、`TTYInspector`（`/bin/ps`、`tcgetattr`、隔离 `tmux`）、`QuickAccessPanel` / `QuickAccessView`、回环 KDC / SSH 与 `orca computer` 后台 AX 按键，**零 Ghostty 窗口、零前台抢占、与正式版 `io.termvault.app` 零冲突**；`E2ERuntimeConfig` 硬限定仅 `.e2e` Bundle ID 生效，部署到正式版 `/Applications/TermVault.app` 100% 保持原生产行为。
 
 开发内循环默认命令（含 `--allow-locked-defer`，锁屏时静默延后、零 LLM 消耗、零弹窗打断）：
 
@@ -27,7 +29,7 @@ make e2e-orca-hud
 python3 -B e2e/orca_l3.py run --suite terminal_hud
 ```
 
-如直连 Ghostty 用例（`direct_ssh_remote_kinit`）需临时避让正式版 `io.termvault.app`，显式添加 `--manage-prod-app`（脚本会在 `finally` 中无条件 `launchctl bootstrap` 恢复）。
+如需显式跑真实 Ghostty 窗口回归（会激活 Ghostty），传 `--terminal-backend ghostty`；其中直连用例（`direct_ssh_remote_kinit`）如遇正式版 `io.termvault.app` 干扰，可加 `--manage-prod-app`（脚本会在 `finally` 中无条件 `launchctl bootstrap` 恢复）。
 
 ## Run A：`app_window` 后台 Agent 驱动执行（12 条）
 

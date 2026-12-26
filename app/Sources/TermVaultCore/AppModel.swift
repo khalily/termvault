@@ -36,10 +36,12 @@ public final class AppModel: ObservableObject {
     public let core: VaultCoreClient
     public let bioStore: BiometricKeyStore
     public let coordinator: ICloudVaultCoordinator
+    public let e2eConfig: E2ERuntimeConfig
     public let hotKey = HotKeyManager()
     public let promptWatcher = TerminalPromptWatcher()
     public var autoLock: AutoLockManager!
-    private let sequenceExecutor = SequenceExecutor.liveGhostty()
+    private let e2eTerminalClient: E2ESimulatedTerminalClient?
+    private let sequenceExecutor: SequenceExecutor
     private let tmuxExecutor = SequenceExecutor.liveTmux()
 
     @Published public var status: VaultStatus?
@@ -110,7 +112,16 @@ public final class AppModel: ObservableObject {
         return raw == "1" || raw == "true" || raw == "yes"
     }
 
-    public init() {
+    public init(e2eConfig: E2ERuntimeConfig = .resolve()) {
+        self.e2eConfig = e2eConfig
+        if let sock = e2eConfig.terminalSocketPath {
+            let client = E2ESimulatedTerminalClient(socketPath: sock)
+            self.e2eTerminalClient = client
+            self.sequenceExecutor = .e2eSimulated(client: client)
+        } else {
+            self.e2eTerminalClient = nil
+            self.sequenceExecutor = .liveGhostty()
+        }
         let defaults = UserDefaults.standard
         let savedVault = ICloudVaultCoordinator.resolveInitialVaultPath(
             savedVaultPath: defaults.string(forKey: "tv.vaultPath")
@@ -139,8 +150,14 @@ public final class AppModel: ObservableObject {
             }
         }
 
-        self.quickAccessController = QuickAccessPanelController(model: self)
-        self.sshAuthController = SSHAuthPanelController(model: self)
+        self.quickAccessController = QuickAccessPanelController(
+            model: self,
+            nonActivatingPresentation: e2eConfig.noActivate
+        )
+        self.sshAuthController = SSHAuthPanelController(
+            model: self,
+            nonActivatingPresentation: e2eConfig.noActivate
+        )
 
         wireCallbacks()
         startEngine()
@@ -220,6 +237,13 @@ public final class AppModel: ObservableObject {
 
     private func configurePromptWatcher() {
         promptWatcher.isEnabled = autoPopOnPasswordPrompt
+        if let client = e2eTerminalClient {
+            promptWatcher.simulatedFrontmostProvider = { client.frontmostApp() }
+            promptWatcher.simulatedFocusedGhosttyProvider = { client.focusedTerminal() }
+            promptWatcher.inspectionProbes = TTYInspectionProbes(
+                readAXFocusedTerminalTail: { pid in client.readAXTail(pid: pid) }
+            )
+        }
         promptWatcher.shouldSuppressPolling = { [weak self] in
             guard let self else { return true }
             return self.isQuickAccessVisible || self.activeSSHAuth != nil
@@ -231,7 +255,7 @@ public final class AppModel: ObservableObject {
             }
         }
         promptWatcher.start()
-        TVLog.info("AppModel", "TermVault initialized vaultPath=\(vaultPath) touchID=\(bioStore.activeTier.rawValue) autoPop=\(autoPopOnPasswordPrompt) axTrusted=\(TerminalAccessibilityReader.isTrusted())")
+        TVLog.info("AppModel", "TermVault initialized vaultPath=\(vaultPath) touchID=\(bioStore.activeTier.rawValue) autoPop=\(autoPopOnPasswordPrompt) axTrusted=\(TerminalAccessibilityReader.isTrusted()) e2eNoActivate=\(e2eConfig.noActivate) e2eSimTerminal=\(e2eTerminalClient != nil)")
     }
 
     public func updateAutoPopOnPasswordPrompt(_ enabled: Bool) {
@@ -664,7 +688,30 @@ public final class AppModel: ObservableObject {
             return
         }
         // Capture frontmost terminal context via pure kernel TTY inspection BEFORE showing HUD.
-        if let frontApp = NSWorkspace.shared.frontmostApplication {
+        if let client = e2eTerminalClient {
+            if let simFront = client.frontmostApp() {
+                previousExternalAppPID = Self.previousExternalAppPID(
+                    frontmostPID: simFront.pid,
+                    selfPID: ProcessInfo.processInfo.processIdentifier
+                )
+                if TTYInspector.isSupportedTerminal(bundleID: simFront.bundleID, name: simFront.name) {
+                    let focusedGhostty = (simFront.bundleID == GhosttyBridge.bundleIdentifier)
+                        ? client.focusedTerminal()
+                        : nil
+                    lastCapturedTerminal = TTYInspector.inspectFrontmostTerminalForHUD(
+                        frontAppPID: simFront.pid,
+                        frontAppBundleID: simFront.bundleID,
+                        frontAppName: simFront.name,
+                        focusedGhostty: focusedGhostty
+                    )
+                } else {
+                    lastCapturedTerminal = nil
+                }
+            } else {
+                previousExternalAppPID = 0
+                lastCapturedTerminal = nil
+            }
+        } else if let frontApp = NSWorkspace.shared.frontmostApplication {
             previousExternalAppPID = Self.previousExternalAppPID(
                 frontmostPID: frontApp.processIdentifier,
                 selfPID: ProcessInfo.processInfo.processIdentifier
@@ -832,14 +879,29 @@ public final class AppModel: ObservableObject {
                 return
             }
 
-            // Tier 2: Direct Ghostty AppleScript injection (only prompts TCC once on explicit user Enter).
+            // Tier 2: Direct Ghostty AppleScript injection (or simulated terminal socket in E2E).
             if term.appBundleID == GhosttyBridge.bundleIdentifier, !term.tty.isEmpty {
-                if let ghosttyTermID = try? GhosttyBridge.resolveTerminalID(forTTY: term.tty) {
+                if let client = e2eTerminalClient {
+                    if let ghosttyTermID = client.resolveTerminalID(forTTY: term.tty) {
+                        TVLog.info("AppModel", "E2E_SIMULATED_FOCUS_TERMINAL id=\(ghosttyTermID)")
+                        try await sequenceExecutor.execute(steps: steps, terminalID: ghosttyTermID)
+                        reactivateApp(pid: term.appPID)
+                        TVLog.info("AppModel", "Injected entry=\(entry.title) via simulated Ghostty channel tty=\(term.tty)")
+                        showToast("已安全注入 \(entry.title)")
+                        return
+                    }
+                } else if let ghosttyTermID = try? GhosttyBridge.resolveTerminalID(forTTY: term.tty) {
                     reactivateApp(pid: term.appPID)
-                    GhosttyBridge.focusTerminal(id: ghosttyTermID)
+                    if e2eConfig.noActivate {
+                        TVLog.info("AppModel", "E2E_SIMULATED_FOCUS_TERMINAL id=\(ghosttyTermID)")
+                    } else {
+                        GhosttyBridge.focusTerminal(id: ghosttyTermID)
+                    }
                     try await sequenceExecutor.execute(steps: steps, terminalID: ghosttyTermID)
                     reactivateApp(pid: term.appPID)
-                    GhosttyBridge.focusTerminal(id: ghosttyTermID)
+                    if !e2eConfig.noActivate {
+                        GhosttyBridge.focusTerminal(id: ghosttyTermID)
+                    }
                     TVLog.info("AppModel", "Injected entry=\(entry.title) via Ghostty AppleScript tty=\(term.tty)")
                     showToast("已安全注入 \(entry.title)")
                     return
@@ -868,6 +930,10 @@ public final class AppModel: ObservableObject {
     }
 
     private func reactivateApp(pid: pid_t) {
+        if e2eConfig.noActivate {
+            TVLog.info("AppModel", "E2E_SIMULATED_REACTIVATE pid=\(pid)")
+            return
+        }
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
         NSApp.yieldActivation(to: app)
         app.activate()

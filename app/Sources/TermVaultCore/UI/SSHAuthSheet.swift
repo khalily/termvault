@@ -12,12 +12,17 @@ public final class SSHAuthPanelController {
     public static let panelAccessibilityIdentifier = "termvault.ssh-auth-panel"
 
     private let model: AppModel
-    private let parker = BackgroundWindowParker()
+    private let nonActivatingPresentation: Bool
+    private let parker: BackgroundWindowParker
     private var panel: SSHAuthPanel?
     private var resignActiveObserver: NSObjectProtocol?
 
-    public init(model: AppModel) {
+    public init(model: AppModel, nonActivatingPresentation: Bool = false) {
         self.model = model
+        self.nonActivatingPresentation = nonActivatingPresentation
+        self.parker = BackgroundWindowParker(
+            normalWindowLevel: nonActivatingPresentation ? E2ERuntimeConfig.backgroundWindowLevel : .normal
+        )
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
@@ -44,8 +49,15 @@ public final class SSHAuthPanelController {
             p.setAccessibilityIdentifier(Self.panelAccessibilityIdentifier)
             p.setAccessibilityRole(.window)
             p.setAccessibilitySubrole(.dialog)
-            p.level = .modalPanel
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            if nonActivatingPresentation {
+                p.isFloatingPanel = false
+                p.hidesOnDeactivate = false
+                p.level = E2ERuntimeConfig.backgroundWindowLevel
+                p.collectionBehavior = []
+            } else {
+                p.level = .modalPanel
+                p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            }
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = true
@@ -61,8 +73,12 @@ public final class SSHAuthPanelController {
                 candidates: NSApp.windows,
                 excluding: p
             )
-            p.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if nonActivatingPresentation {
+                p.orderBack(nil)
+            } else {
+                p.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
     }
 
@@ -72,6 +88,10 @@ public final class SSHAuthPanelController {
     }
 
     public func restoreParkedWindowsFront() {
+        if nonActivatingPresentation {
+            parker.releaseAfterPanelHidden(appIsActive: false)
+            return
+        }
         parker.restoreFront()
     }
 

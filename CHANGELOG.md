@@ -20,6 +20,7 @@
 - 新增 Orca 后台无打扰 L3 E2E 执行器（`e2e/orca_l3.py`、`e2e/test_orca_l3.py`、`e2e/ORCA_L3_PROTOCOL.md`、`orca.yaml` 与 `Makefile` `e2e-orca-*` 目标），移除 `AGENTS.md` 中的同步 `ask_question` L3 确认弹窗门禁，改为未锁屏直接后台静默执行、锁屏记为 `L3_DEFERRED_LOCKED`。
 - 新增主窗口标准 macOS 快捷键（`⌘N` 新建终端密码、`⇧⌘N` 导入/生成 SSH 密钥、`⌘F` 聚焦搜索框、`⌘,` 打开设置、`⌘L` 锁定密码库）与工具栏「新建」菜单自定义无障碍操作（`toolbar-new-menu`），便于键盘与后台无障碍自动化操作。
 - 新增 E2E 隔离启动与触发 `--no-activate` 模式（`TermVaultApp`、`e2e/harness.py`、`e2e/orca_l3.py`），并扩展 `inspect-windows` 的 `panel_window_count` 与脱敏 `SSH authorization sheet requested` 日志标记以兼容主窗最小化/后台场景。
+- 新增无打扰模拟终端 L3 E2E 模式（`E2ERuntimeConfig` 硬限定仅 `io.termvault.app.e2e` 生效，`io.termvault.app` 正式版硬禁用）：默认 `--terminal-backend simulated` 通过单线程本地 PTY 宿主（`e2e/harness.py pty-host` + `0600` Unix socket `e2e-terminal.sock`）提供真实 `/dev/ttysXXX`、`/bin/ps`、`tcgetattr` 与隔离 `tmux` 链路；E2E 隔离包设 `LSUIElement=true` 与 `.accessory` 策略，主窗、SwiftUI Sheet、`QuickAccessPanel` 与 `SSHAuthPanel` 均锁定次正常窗口层 `layer = -1` + `orderBack(nil)` 且不触发 `NSApp.activate` 或 Ghostty AppleScript 抢屏，`cmd_verify` 额外校验 `min_target_z > compare_normal_z` 防止视觉 Z 序抢占（原 `--terminal-backend ghostty` 保留为显式可选模式）。
 
 ### 修复
 

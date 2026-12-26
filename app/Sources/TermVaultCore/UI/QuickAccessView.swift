@@ -9,7 +9,7 @@ public struct QuickAccessView: View {
     @State private var selectedIndex: Int = 0
     @State private var masterPasswordInput: String = ""
     @State private var secretPreviews: [String: TOTPCode] = [:]
-    @FocusState private var searchFocused: Bool
+    @State private var searchFocusRequestID: Int = 0
     @State private var keyMonitor: Any?
 
     public init(model: AppModel, onClose: @escaping () -> Void) {
@@ -49,7 +49,7 @@ public struct QuickAccessView: View {
         .onAppear {
             selectedIndex = 0
             query = ""
-            searchFocused = true
+            searchFocusRequestID &+= 1
             installKeyMonitor()
             refreshTOTPPreviews()
         }
@@ -67,7 +67,7 @@ public struct QuickAccessView: View {
         .onChange(of: model.hudSessionID) { _, _ in
             query = ""
             selectedIndex = 0
-            searchFocused = true
+            searchFocusRequestID &+= 1
             if model.isUnlocked {
                 refreshTOTPPreviews()
             }
@@ -76,10 +76,7 @@ public struct QuickAccessView: View {
             if unlocked && model.isQuickAccessVisible {
                 query = ""
                 selectedIndex = 0
-                searchFocused = true
-                DispatchQueue.main.async {
-                    searchFocused = true
-                }
+                searchFocusRequestID &+= 1
                 refreshTOTPPreviews()
             }
         }
@@ -206,20 +203,29 @@ public struct QuickAccessView: View {
         .background(color.opacity(0.11))
     }
 
+    private func submitSelectedEntry() {
+        guard model.isQuickAccessVisible, model.isUnlocked, ranked.indices.contains(selectedIndex) else { return }
+        let target = ranked[selectedIndex]
+        Task { await model.performQuickAccessPrimaryAction(entry: target) }
+    }
+
     private var searchBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16))
                 .foregroundStyle(.secondary)
-            TextField("搜索跳板机、服务器密码或 SSH 密钥…", text: $query)
-                .textFieldStyle(.plain)
-                .font(.system(size: 17))
-                .focused($searchFocused)
-                .onSubmit {
-                    guard model.isQuickAccessVisible, model.isUnlocked, ranked.indices.contains(selectedIndex) else { return }
-                    let target = ranked[selectedIndex]
-                    Task { await model.performQuickAccessPrimaryAction(entry: target) }
-                }
+            AXTextField(
+                "搜索跳板机、服务器密码或 SSH 密钥…",
+                text: $query,
+                font: .systemFont(ofSize: 17),
+                accessibilityIdentifier: "quick-access-search",
+                accessibilityLabel: "搜索跳板机、服务器密码或 SSH 密钥…",
+                isBordered: false,
+                drawsBackground: false,
+                focusRingType: .none,
+                focusRequestID: searchFocusRequestID,
+                onSubmit: submitSelectedEntry
+            )
             if !query.isEmpty {
                 Button {
                     query = ""

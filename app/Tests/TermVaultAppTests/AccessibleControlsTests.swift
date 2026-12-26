@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import TermVaultCore
 
@@ -132,6 +133,7 @@ final class AccessibleControlsTests: XCTestCase {
         textView.setAccessibilitySelectedText("ax")
         XCTAssertEqual(textView.string, "from-ax")
         XCTAssertEqual(observed, ["initial-note", "from-ax"])
+        XCTAssertTrue(textView.accessibilityPerformPress())
     }
 
     func testPanelTitlesAndSettingsPresetsMetadata() {
@@ -150,5 +152,50 @@ final class AccessibleControlsTests: XCTestCase {
         XCTAssertEqual(Set(labels).count, 4)
         let combos = SettingsView.quickAccessPresets.map(\.combo)
         XCTAssertEqual(Set(combos).count, 4)
+    }
+
+    func testAXTextFieldBorderlessOptionsAndInsertNewlineOnSubmit() {
+        var submitted = 0
+        var bindingValue = ""
+        let binding = Binding<String>(get: { bindingValue }, set: { bindingValue = $0 })
+        let field = AXTextField(
+            "搜索",
+            text: binding,
+            accessibilityIdentifier: "quick-access-search",
+            isBordered: false,
+            drawsBackground: false,
+            focusRingType: .none,
+            onSubmit: { submitted += 1 }
+        )
+        let coordinator = field.makeCoordinator()
+        let control = AXSyncedNSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        control.isBordered = field.isBordered
+        control.isBezeled = field.isBordered
+        control.drawsBackground = field.drawsBackground
+        control.focusRingType = field.focusRingType
+        control.onTextChange = { coordinator.syncText($0) }
+        control.setAccessibilityIdentifier("quick-access-search")
+
+        XCTAssertFalse(control.isBordered)
+        XCTAssertFalse(control.drawsBackground)
+        XCTAssertEqual(control.focusRingType, .none)
+
+        control.setAccessibilityValue("kinit")
+        XCTAssertEqual(bindingValue, "kinit")
+
+        let handled = coordinator.control(
+            control,
+            textView: NSTextView(),
+            doCommandBy: #selector(NSResponder.insertNewline(_:))
+        )
+        XCTAssertTrue(handled)
+        XCTAssertEqual(submitted, 1)
+
+        // Newly mounted AXTextField with focusRequestID > 0 must start with lastFocusRequestID == 0
+        // so Quick Access search regains focus when mounted after unlocking inside the HUD.
+        let deferred = AXTextField("搜索", text: binding, focusRequestID: 2)
+        XCTAssertEqual(deferred.makeCoordinator().lastFocusRequestID, 0)
+        let defaultField = AXTextField("普通字段", text: binding)
+        XCTAssertEqual(defaultField.makeCoordinator().lastFocusRequestID, 0)
     }
 }

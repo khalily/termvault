@@ -25,7 +25,9 @@ import json
 import os
 import plistlib
 import pty
+import re
 import select
+import selectors
 import shutil
 import signal
 import socket
@@ -205,6 +207,7 @@ def _swift_inspect_onscreen_windows_source(pid: int, compare_bundle_id: str = ""
         "let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []; "
         "var windows: [[String: Any]] = []; "
         "var targetMainIdx: Int? = nil; "
+        "var minTargetZ: Int? = nil; "
         "var compareNormalIdx: Int? = nil; "
         "for (idx, info) in list.enumerated() { "
         "  let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? -1; "
@@ -216,13 +219,14 @@ def _swift_inspect_onscreen_windows_source(pid: int, compare_bundle_id: str = ""
         "    compareNormalIdx = idx; "
         "  }; "
         "  if owner == targetPID && layer < 20 && width >= 200 && height >= 120 { "
-        "    let isMain = (layer == 0 && width >= 800 && height >= 500); "
-        "    let isHUD = (layer > 0 && width >= 500 && height >= 300); "
+        "    if minTargetZ == nil { minTargetZ = idx }; "
+        "    let isMain = (layer <= 0 && width >= 800 && height >= 500); "
+        "    let isHUD = ((layer > 0 && width >= 500 && height >= 300) || (layer <= 0 && !isMain && width >= 500 && height >= 300)); "
         "    if isMain && targetMainIdx == nil { targetMainIdx = idx }; "
         "    windows.append([\"zIndex\": idx, \"layer\": layer, \"width\": width, \"height\": height, \"isMain\": isMain, \"isHUD\": isHUD]); "
         "  }; "
         "}; "
-        "let payload: [String: Any] = [\"pid\": targetPID, \"windows\": windows, \"main_window_count\": windows.filter { ($0[\"isMain\"] as? Bool) == true }.count, \"hud_window_count\": windows.filter { ($0[\"isHUD\"] as? Bool) == true }.count, \"panel_window_count\": windows.filter { (($0[\"layer\"] as? Int) ?? 0) > 0 }.count, \"target_main_z\": targetMainIdx ?? NSNull(), \"compare_normal_z\": compareNormalIdx ?? NSNull()]; "
+        "let payload: [String: Any] = [\"pid\": targetPID, \"windows\": windows, \"main_window_count\": windows.filter { ($0[\"isMain\"] as? Bool) == true }.count, \"hud_window_count\": windows.filter { ($0[\"isHUD\"] as? Bool) == true }.count, \"panel_window_count\": windows.filter { let l = ($0[\"layer\"] as? Int) ?? 0; let m = ($0[\"isMain\"] as? Bool) == true; let w = ($0[\"width\"] as? Double) ?? 0; let h = ($0[\"height\"] as? Double) ?? 0; return l > 0 || (l <= 0 && !m && w >= 350 && h >= 200) }.count, \"target_main_z\": targetMainIdx ?? NSNull(), \"min_target_z\": minTargetZ ?? NSNull(), \"compare_normal_z\": compareNormalIdx ?? NSNull()]; "
         "let data = try! JSONSerialization.data(withJSONObject: payload); "
         "FileHandle.standardOutput.write(data)"
     )
@@ -431,6 +435,7 @@ def build_e2e_app(run_dir: Path, vaultcore_bin: Path, release: bool) -> Path:
     run_checked(["/usr/bin/plutil", "-replace", "CFBundleIdentifier", "-string", E2E_BUNDLE_ID, str(plist)])
     run_checked(["/usr/bin/plutil", "-replace", "CFBundleName", "-string", E2E_APP_NAME, str(plist)])
     run_checked(["/usr/bin/plutil", "-replace", "CFBundleDisplayName", "-string", E2E_APP_NAME, str(plist)])
+    run_checked(["/usr/bin/plutil", "-replace", "LSUIElement", "-bool", "true", str(plist)])
 
     run_checked(["/usr/bin/codesign", "--force", "--sign", "-", str(helpers_dir / "vaultcore")])
     run_checked(["/usr/bin/codesign", "--force", "--sign", "-", str(app_bundle)])
@@ -1167,11 +1172,23 @@ def cmd_launch_app(args: argparse.Namespace) -> int:
 
     mode = getattr(args, "mode", "background")
     no_activate = bool(getattr(args, "no_activate", False))
+    simulated_terminal = bool(getattr(args, "simulated_terminal", False))
+    if simulated_terminal:
+        no_activate = True
+        sock_path, host_pid = _ensure_pty_host(run_dir, manifest)
+        manifest["terminal_sock"] = str(sock_path)
+        manifest["pty_host_pid"] = host_pid
+        manifest["terminal_backend"] = "simulated"
+        env["TERMVAULT_E2E_TERMINAL_SOCK"] = str(sock_path)
+    else:
+        manifest["terminal_backend"] = "ghostty"
+    if no_activate:
+        env["TERMVAULT_E2E_NO_ACTIVATE"] = "1"
     executable = Path(manifest["app_bundle"]) / "Contents" / "MacOS" / "TermVault"
     if mode == "window":
         argv = [str(executable)] + (["--no-activate"] if no_activate else [])
     else:
-        argv = [str(executable), "--background"]
+        argv = [str(executable), "--background"] + (["--no-activate"] if no_activate else [])
     try:
         proc = subprocess.Popen(
             argv,
@@ -1385,6 +1402,677 @@ end tell
     return res.returncode == 0 and res.stdout.strip() in ("closed", "missing")
 
 
+class _TerminalScreenBuffer:
+    """Minimal ANSI-stripping rolling screen buffer with OSC title extraction and UTF-16 caret tracking."""
+
+    def __init__(self, max_chars: int = 4096) -> None:
+        self.max_chars = max_chars
+        self.title: str = ""
+        self._lines: List[str] = [""]
+        self._col: int = 0
+        self._state: str = "normal"
+        self._osc_buf: List[str] = []
+
+    def feed(self, data: bytes) -> None:
+        chunk = data.decode("utf-8", errors="replace")
+        for ch in chunk:
+            st = self._state
+            if st == "normal":
+                if ch == "\x1b":
+                    self._state = "esc"
+                elif ch == "\r":
+                    self._col = 0
+                elif ch == "\n":
+                    self._lines.append("")
+                    self._col = 0
+                    self._trim()
+                elif ch == "\b":
+                    if self._col > 0:
+                        self._col -= 1
+                elif ch == "\t":
+                    next_col = ((self._col // 8) + 1) * 8
+                    cur = self._lines[-1]
+                    if len(cur) < self._col:
+                        cur += " " * (self._col - len(cur))
+                    pad = " " * (next_col - self._col)
+                    self._lines[-1] = cur[: self._col] + pad + cur[self._col + len(pad) :]
+                    self._col = next_col
+                elif ord(ch) >= 0x20:
+                    cur = self._lines[-1]
+                    if self._col < len(cur):
+                        self._lines[-1] = cur[: self._col] + ch + cur[self._col + 1 :]
+                    elif self._col == len(cur):
+                        self._lines[-1] = cur + ch
+                    else:
+                        self._lines[-1] = cur + (" " * (self._col - len(cur))) + ch
+                    self._col += 1
+                    self._trim()
+            elif st == "esc":
+                if ch == "[":
+                    self._state = "csi"
+                elif ch == "]":
+                    self._osc_buf = []
+                    self._state = "osc"
+                else:
+                    self._state = "normal"
+            elif st == "csi":
+                if 0x40 <= ord(ch) <= 0x7E:
+                    self._state = "normal"
+            elif st == "osc":
+                if ch == "\x07":
+                    self._finish_osc()
+                    self._state = "normal"
+                elif ch == "\x1b":
+                    self._state = "osc_esc"
+                else:
+                    if len(self._osc_buf) < 512:
+                        self._osc_buf.append(ch)
+            elif st == "osc_esc":
+                if ch == "\\":
+                    self._finish_osc()
+                self._state = "normal"
+
+    def _finish_osc(self) -> None:
+        raw = "".join(self._osc_buf)
+        self._osc_buf = []
+        if ";" in raw:
+            code, val = raw.split(";", 1)
+            if code in ("0", "2"):
+                self.title = val.strip()
+
+    def _trim(self) -> None:
+        joined_len = sum(len(ln) for ln in self._lines) + max(0, len(self._lines) - 1)
+        if joined_len <= self.max_chars:
+            return
+        while len(self._lines) > 1 and joined_len > self.max_chars:
+            removed = self._lines.pop(0)
+            joined_len -= len(removed) + 1
+        if len(self._lines) == 1 and len(self._lines[0]) > self.max_chars:
+            drop = len(self._lines[0]) - self.max_chars
+            self._lines[0] = self._lines[0][drop:]
+            self._col = max(0, self._col - drop)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self._lines)
+
+    @property
+    def cursor_utf16_offset(self) -> int:
+        prefix_lines = self._lines[:-1]
+        prefix = ("\n".join(prefix_lines) + "\n") if prefix_lines else ""
+        line_prefix = self._lines[-1][: self._col]
+        full_prefix = prefix + line_prefix
+        return len(full_prefix.encode("utf-16-le")) // 2
+
+
+def _pty_host_call(sock_path: Path | str, payload: Dict[str, Any], timeout: float = 5.0) -> Dict[str, Any]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(sock_path))
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        chunks = bytearray()
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.extend(data)
+            if b"\n" in chunks or len(chunks) > 65536:
+                break
+    if not chunks:
+        raise RuntimeError(f"empty response from pty-host for {payload.get('cmd')}")
+    resp = json.loads(chunks.split(b"\n", 1)[0].decode("utf-8"))
+    if not resp.get("ok"):
+        raise RuntimeError(f"pty-host {payload.get('cmd')} failed: {resp.get('error')}")
+    return resp
+
+
+def _pty_host_minimal_env() -> Dict[str, str]:
+    env: Dict[str, str] = {
+        "PATH": os.environ.get("PATH") or "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "TERM": "xterm-256color",
+        "LC_CTYPE": "UTF-8",
+    }
+    for key in ("HOME", "USER", "TMPDIR"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
+def _stop_pty_host_gracefully(sock_path: Path | str, pid: int) -> None:
+    try:
+        _pty_host_call(sock_path, {"cmd": "stop_all"}, timeout=1.0)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    _kill_pid(pid, "pty-host")
+
+
+def _ensure_pty_host(run_dir: Path, manifest: Dict[str, Any]) -> Tuple[Path, int]:
+    sock_path = Path(manifest.get("terminal_sock") or (run_dir / "e2e-terminal.sock"))
+    existing_pid = manifest.get("pty_host_pid")
+    if isinstance(existing_pid, int) and _process_belongs_to_sandbox(existing_pid, run_dir, "pty-host"):
+        try:
+            resp = _pty_host_call(sock_path, {"cmd": "ping"}, timeout=2.0)
+            if resp.get("ok"):
+                return sock_path, existing_pid
+        except (OSError, ValueError, RuntimeError):
+            pass
+        _stop_pty_host_gracefully(sock_path, existing_pid)
+
+    sock_path.unlink(missing_ok=True)
+    ready_file = run_dir / "pty-host.ready"
+    ready_file.unlink(missing_ok=True)
+    log_path = run_dir / "pty-host.log"
+    log_fh = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).resolve()),
+                "pty-host",
+                "--run-dir",
+                str(run_dir),
+                "--socket",
+                str(sock_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            env=_pty_host_minimal_env(),
+            start_new_session=True,
+        )
+    finally:
+        log_fh.close()
+
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:] if log_path.is_file() else ""
+            raise RuntimeError(f"pty-host exited early ({proc.returncode}): {tail}")
+        if ready_file.is_file() and sock_path.exists():
+            try:
+                resp = _pty_host_call(sock_path, {"cmd": "ping"}, timeout=1.5)
+                if resp.get("ok"):
+                    manifest["terminal_sock"] = str(sock_path)
+                    manifest["pty_host_pid"] = proc.pid
+                    save_manifest(run_dir, manifest)
+                    return sock_path, proc.pid
+            except (OSError, ValueError, RuntimeError):
+                pass
+        time.sleep(0.05)
+
+    _kill_pid(proc.pid, "pty-host")
+    try:
+        proc.wait(timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise RuntimeError("pty-host did not become ready within 8s")
+
+
+def _reap_pid_with_timeout(pid: int, timeout: float = 0.5) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.02)
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+
+
+def _close_session_fd(session: Dict[str, Any], sel: selectors.BaseSelector) -> None:
+    master_fd = session.get("master_fd")
+    if isinstance(master_fd, int):
+        try:
+            sel.unregister(master_fd)
+        except Exception:
+            pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        session["master_fd"] = None
+
+
+def _signal_session_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    except PermissionError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _stop_pty_session(session: Dict[str, Any], sel: selectors.BaseSelector) -> None:
+    _close_session_fd(session, sel)
+    pid = session.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return
+    _signal_session_group(pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.05)
+
+    _signal_session_group(pid, signal.SIGKILL)
+    _reap_pid_with_timeout(pid, timeout=0.5)
+
+
+def _stop_all_pty_sessions(
+    sessions: Dict[str, Dict[str, Any]],
+    session_order: List[str],
+    sel: selectors.BaseSelector,
+    grace_seconds: float = 0.8,
+) -> int:
+    active = list(sessions.values())
+    sessions.clear()
+    session_order.clear()
+    pids: List[int] = []
+    for sess in active:
+        _close_session_fd(sess, sel)
+        pid = sess.get("pid")
+        if isinstance(pid, int) and pid > 1:
+            _signal_session_group(pid, signal.SIGTERM)
+            pids.append(pid)
+
+    pending = set(pids)
+    deadline = time.monotonic() + grace_seconds
+    while pending and time.monotonic() < deadline:
+        for pid in list(pending):
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    pending.discard(pid)
+            except ChildProcessError:
+                pending.discard(pid)
+        if pending:
+            time.sleep(0.02)
+
+    for pid in list(pending):
+        _signal_session_group(pid, signal.SIGKILL)
+    for pid in list(pending):
+        _reap_pid_with_timeout(pid, timeout=0.5)
+    return len(active)
+
+
+def _write_all_pty(master_fd: int, data: bytes, timeout: float = 2.0) -> None:
+    view = memoryview(data)
+    offset = 0
+    deadline = time.monotonic() + timeout
+    while offset < len(data):
+        try:
+            written = os.write(master_fd, view[offset:])
+            offset += written
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("PTY write timed out")
+            _, writable, _ = select.select([], [master_fd], [], min(0.1, remaining))
+            if not writable and time.monotonic() >= deadline:
+                raise TimeoutError("PTY write timed out")
+
+
+def cmd_pty_host(args: argparse.Namespace) -> int:
+    """Single-threaded headless macOS PTY host serving simulated Ghostty semantics over AF_UNIX."""
+    run_dir = Path(args.run_dir).resolve()
+    sock_path = Path(args.socket).resolve()
+    ready_file = run_dir / "pty-host.ready"
+
+    stop_requested = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    sock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    sock_path.unlink(missing_ok=True)
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old_umask = os.umask(0o077)
+    try:
+        server.bind(str(sock_path))
+    finally:
+        os.umask(old_umask)
+    os.chmod(sock_path, 0o600)
+    server.listen(16)
+    server.setblocking(False)
+
+    sel = selectors.DefaultSelector()
+    sel.register(server, selectors.EVENT_READ, data=("server", None))
+
+    sessions: Dict[str, Dict[str, Any]] = {}
+    session_order: List[str] = []
+
+    def _log(msg: str) -> None:
+        sys.stderr.write(f"[pty-host] {msg}\n")
+        sys.stderr.flush()
+
+    def _reap_dead() -> None:
+        dead_ids: List[str] = []
+        for sid, sess in sessions.items():
+            pid = sess.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    wpid, _ = os.waitpid(pid, os.WNOHANG)
+                    if wpid == pid:
+                        dead_ids.append(sid)
+                except ChildProcessError:
+                    dead_ids.append(sid)
+        for sid in dead_ids:
+            sess = sessions.pop(sid, None)
+            if sid in session_order:
+                session_order.remove(sid)
+            if sess is not None:
+                mfd = sess.get("master_fd")
+                if isinstance(mfd, int):
+                    try:
+                        sel.unregister(mfd)
+                    except Exception:
+                        pass
+                    try:
+                        os.close(mfd)
+                    except OSError:
+                        pass
+                _log(f"session exited id={sid} session_key={sess.get('session_key')}")
+
+    def _remove_session(sid: str) -> None:
+        sess = sessions.pop(sid, None)
+        if sid in session_order:
+            session_order.remove(sid)
+        if sess is not None:
+            _stop_pty_session(sess, sel)
+            _log(f"stopped session id={sid} session_key={sess.get('session_key')}")
+
+    def _focused_session() -> Optional[Dict[str, Any]]:
+        for sid in reversed(session_order):
+            sess = sessions.get(sid)
+            if sess is not None:
+                return sess
+        return None
+
+    def _handle_command(req: Dict[str, Any]) -> Dict[str, Any]:
+        cmd = str(req.get("cmd") or "")
+        if cmd == "ping":
+            return {"ok": True, "pid": os.getpid()}
+        if cmd == "frontmost":
+            return {
+                "ok": True,
+                "pid": os.getpid(),
+                "bundle_id": "com.mitchellh.ghostty",
+                "name": "Ghostty",
+            }
+        if cmd == "spawn":
+            argv = req.get("argv")
+            if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+                return {"ok": False, "error": "invalid argv"}
+            session_key = str(req.get("session_key") or "default")
+            title = str(req.get("title") or "")
+            stop_others = bool(req.get("stop_others", False))
+            env_overrides = req.get("env") if isinstance(req.get("env"), dict) else {}
+
+            if stop_others:
+                _stop_all_pty_sessions(sessions, session_order, sel)
+            else:
+                for old_id, old_sess in list(sessions.items()):
+                    if old_sess.get("session_key") == session_key:
+                        _remove_session(old_id)
+
+            child_env = os.environ.copy()
+            child_env.setdefault("TERM", "xterm-256color")
+            for k, v in env_overrides.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    child_env[k] = v
+
+            master_fd, slave_fd = pty.openpty()
+            try:
+                winsize = struct.pack("HHHH", 24, 80, 0, 0)
+                fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+                slave_tty = os.ttyname(slave_fd)
+            except Exception as exc:
+                os.close(master_fd)
+                os.close(slave_fd)
+                return {"ok": False, "error": f"pty init failed: {exc}"}
+
+            try:
+                pid = os.fork()
+            except OSError as exc:
+                os.close(master_fd)
+                os.close(slave_fd)
+                return {"ok": False, "error": f"pty fork failed: {exc}"}
+            if pid == 0:
+                try:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.setsid()
+                    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+                    os.dup2(slave_fd, 0)
+                    os.dup2(slave_fd, 1)
+                    os.dup2(slave_fd, 2)
+                    if slave_fd > 2:
+                        os.close(slave_fd)
+                    try:
+                        max_fd = os.sysconf("SC_OPEN_MAX")
+                    except (ValueError, OSError):
+                        max_fd = 1024
+                    os.closerange(3, min(max_fd, 65536))
+                    os.execve(argv[0], argv, child_env)
+                except BaseException:
+                    os._exit(127)
+
+            os.close(slave_fd)
+            os.set_blocking(master_fd, False)
+            sid = f"sim-{uuid.uuid4().hex[:8]}"
+            sess: Dict[str, Any] = {
+                "id": sid,
+                "session_key": session_key,
+                "pid": pid,
+                "tty": slave_tty,
+                "master_fd": master_fd,
+                "screen": _TerminalScreenBuffer(max_chars=4096),
+                "default_title": title,
+            }
+            try:
+                sel.register(master_fd, selectors.EVENT_READ, data=("pty", sid))
+            except Exception as exc:
+                _stop_pty_session(sess, sel)
+                return {"ok": False, "error": f"pty selector register failed: {exc}"}
+            sessions[sid] = sess
+            session_order.append(sid)
+            _log(f"spawned session_key={session_key} id={sid} pid={pid} tty={slave_tty}")
+            return {"ok": True, "id": sid, "pid": pid, "tty": slave_tty}
+
+        if cmd == "stop_session":
+            session_key = str(req.get("session_key") or "")
+            removed = 0
+            for old_id, old_sess in list(sessions.items()):
+                if old_sess.get("session_key") == session_key:
+                    _remove_session(old_id)
+                    removed += 1
+            return {"ok": True, "removed": removed}
+
+        if cmd == "stop_all":
+            removed = _stop_all_pty_sessions(sessions, session_order, sel)
+            return {"ok": True, "removed": removed}
+
+        if cmd == "ax_tail":
+            sess = sessions.get(str(req.get("id") or "")) if req.get("id") else None
+            if sess is None:
+                req_pid = req.get("pid")
+                if isinstance(req_pid, int) and req_pid > 0 and req_pid != os.getpid():
+                    for cand in reversed([sessions[s] for s in session_order if s in sessions]):
+                        if cand.get("pid") == req_pid:
+                            sess = cand
+                            break
+            if sess is None:
+                sess = _focused_session()
+            if sess is None:
+                return {"ok": True, "text": "", "cursor_utf16_offset": 0}
+            screen: _TerminalScreenBuffer = sess["screen"]
+            return {
+                "ok": True,
+                "id": sess["id"],
+                "tty": sess["tty"],
+                "text": screen.text,
+                "cursor_utf16_offset": screen.cursor_utf16_offset,
+            }
+
+        if cmd == "focused_terminal":
+            sess = _focused_session()
+            if sess is None:
+                return {"ok": True, "id": "", "tty": "", "pid": 0, "title": ""}
+            screen = sess["screen"]
+            title = screen.title or sess.get("default_title") or ""
+            return {
+                "ok": True,
+                "id": sess["id"],
+                "tty": sess["tty"],
+                "pid": sess["pid"],
+                "title": title,
+            }
+
+        if cmd == "resolve_terminal_id":
+            target_tty = str(req.get("tty") or "")
+            for sid in reversed(session_order):
+                sess = sessions.get(sid)
+                if sess is not None and sess.get("tty") == target_tty:
+                    return {"ok": True, "id": sid}
+            return {"ok": True, "id": ""}
+
+        if cmd == "terminal_exists":
+            sid = str(req.get("id") or "")
+            return {"ok": True, "exists": sid in sessions}
+
+        if cmd == "send_text":
+            # Security invariant: never log `text` or raw JSON payload.
+            sid = str(req.get("id") or "")
+            text = req.get("text")
+            sess = sessions.get(sid)
+            if sess is None:
+                return {"ok": False, "error": f"terminal not found: {sid}"}
+            if not isinstance(text, str):
+                return {"ok": False, "error": "text must be a string"}
+            mfd = sess.get("master_fd")
+            if not isinstance(mfd, int):
+                return {"ok": False, "error": "pty closed"}
+            try:
+                _write_all_pty(mfd, text.encode("utf-8"))
+            except (OSError, TimeoutError):
+                return {"ok": False, "error": "pty write failed"}
+            return {"ok": True}
+
+        if cmd == "send_key":
+            sid = str(req.get("id") or "")
+            key = str(req.get("key") or "").lower()
+            sess = sessions.get(sid)
+            if sess is None:
+                return {"ok": False, "error": f"terminal not found: {sid}"}
+            mfd = sess.get("master_fd")
+            if not isinstance(mfd, int):
+                return {"ok": False, "error": "pty closed"}
+            key_map = {"enter": b"\r", "return": b"\r", "tab": b"\t"}
+            if key not in key_map:
+                return {"ok": False, "error": f"unsupported key: {key}"}
+            _write_all_pty(mfd, key_map[key])
+            return {"ok": True}
+
+        return {"ok": False, "error": f"unknown cmd: {cmd}"}
+
+    tmp_ready = ready_file.with_suffix(".ready.tmp")
+    tmp_ready.write_text(f"PTY_HOST_READY pid={os.getpid()}\n", encoding="utf-8")
+    os.chmod(tmp_ready, 0o600)
+    tmp_ready.replace(ready_file)
+    _log(f"ready pid={os.getpid()} socket={sock_path}")
+
+    try:
+        while not stop_requested:
+            events = sel.select(timeout=0.2)
+            for key, _mask in events:
+                kind, sid = key.data
+                if kind == "server":
+                    try:
+                        conn, _ = server.accept()
+                    except OSError:
+                        continue
+                    try:
+                        conn.settimeout(2.0)
+                        buf = bytearray()
+                        while True:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                            if b"\n" in buf or len(buf) > 65536:
+                                break
+                        raw = buf.split(b"\n", 1)[0]
+                        if not raw:
+                            resp = {"ok": False, "error": "empty request"}
+                        else:
+                            req_obj = json.loads(raw.decode("utf-8"))
+                            if not isinstance(req_obj, dict):
+                                resp = {"ok": False, "error": "request must be object"}
+                            else:
+                                resp = _handle_command(req_obj)
+                    except Exception as exc:
+                        resp = {"ok": False, "error": str(exc)}
+                    try:
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
+                elif kind == "pty" and isinstance(sid, str):
+                    sess = sessions.get(sid)
+                    if sess is None:
+                        continue
+                    mfd = key.fileobj
+                    try:
+                        data = os.read(int(mfd), 8192)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                            continue
+                        data = b""
+                    if not data:
+                        _remove_session(sid)
+                    else:
+                        sess["screen"].feed(data)
+            _reap_dead()
+    finally:
+        _stop_all_pty_sessions(sessions, session_order, sel)
+        try:
+            sel.unregister(server)
+        except Exception:
+            pass
+        sel.close()
+        server.close()
+        sock_path.unlink(missing_ok=True)
+        ready_file.unlink(missing_ok=True)
+        _log("stopped cleanly")
+    return 0
+
+
 def _record_case_offset(run_dir: Path, case_id: str) -> None:
     err_log = run_dir / "termvault.err.log"
     offset = err_log.stat().st_size if err_log.is_file() else 0
@@ -1564,6 +2252,45 @@ def cmd_trigger(args: argparse.Namespace) -> int:
 
     if trigger == "direct_ssh_remote_kinit":
         cmd = f'/bin/bash "{smoke_sh}" direct_ssh_remote_kinit'
+        if args.backend == "simulated":
+            sock_path, host_pid = _ensure_pty_host(run_dir, manifest)
+            manifest["terminal_backend"] = "simulated"
+            manifest["terminal_sock"] = str(sock_path)
+            manifest["pty_host_pid"] = host_pid
+            save_manifest(run_dir, manifest)
+            ssh_log = run_dir / "ssh-server.log"
+            ssh_log_offset = ssh_log.stat().st_size if ssh_log.is_file() else 0
+            spawn_resp = _pty_host_call(
+                sock_path,
+                {
+                    "cmd": "spawn",
+                    "session_key": "direct",
+                    "stop_others": True,
+                    "title": "remote-kinit",
+                    "argv": ["/bin/bash", str(smoke_sh), "direct_ssh_remote_kinit"],
+                    "env": {"LC_ALL": "C", "TERM": "xterm-256color"},
+                },
+            )
+            sim_tty = str(spawn_resp.get("tty") or "")
+            manifest["simulated_direct_id"] = spawn_resp.get("id")
+            save_manifest(run_dir, manifest)
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                log_ready = False
+                if ssh_log.is_file():
+                    with open(ssh_log, "rb") as fh:
+                        fh.seek(ssh_log_offset)
+                        log_ready = "SSH_FIXTURE_REMOTE_KINIT_PROMPTED" in fh.read().decode("utf-8", errors="replace")
+                if log_ready:
+                    ax_resp = _pty_host_call(sock_path, {"cmd": "ax_tail", "id": spawn_resp.get("id")})
+                    ax_text = str(ax_resp.get("text") or "").lower()
+                    flags = _read_tty_flags(sim_tty)
+                    if "password" in ax_text and flags == (False, False):
+                        print(f"PROMPT_READY=true mode=direct_ssh_remote_kinit backend=simulated tty={sim_tty}")
+                        return 0
+                time.sleep(0.1)
+            _pty_host_call(sock_path, {"cmd": "stop_session", "session_key": "direct"})
+            raise RuntimeError("timed out waiting for simulated direct_ssh_remote_kinit password prompt")
         if args.backend == "manual":
             print("TRIGGER_MODE=manual")
             print(f"RUN_IN_GHOSTTY={cmd}")
@@ -1603,6 +2330,32 @@ def cmd_trigger(args: argparse.Namespace) -> int:
 
     if trigger == "direct_kinit":
         cmd = f'/bin/bash "{smoke_sh}" direct_kinit'
+        if args.backend == "simulated":
+            sock_path, host_pid = _ensure_pty_host(run_dir, manifest)
+            manifest["terminal_backend"] = "simulated"
+            manifest["terminal_sock"] = str(sock_path)
+            manifest["pty_host_pid"] = host_pid
+            save_manifest(run_dir, manifest)
+            spawn_resp = _pty_host_call(
+                sock_path,
+                {
+                    "cmd": "spawn",
+                    "session_key": "direct",
+                    "stop_others": True,
+                    "title": "kinit",
+                    "argv": ["/bin/bash", str(smoke_sh), "direct_kinit"],
+                    "env": {"LC_ALL": "C", "TERM": "xterm-256color"},
+                },
+            )
+            sim_tty = str(spawn_resp.get("tty") or "")
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if _read_tty_flags(sim_tty) == (True, False):
+                    print(f"PROMPT_READY=true mode=direct_kinit backend=simulated tty={sim_tty}")
+                    return 0
+                time.sleep(0.1)
+            _pty_host_call(sock_path, {"cmd": "stop_session", "session_key": "direct"})
+            raise RuntimeError("timed out waiting for simulated direct_kinit echo-off prompt")
         if args.backend == "manual":
             print("TRIGGER_MODE=manual")
             print(f"RUN_IN_GHOSTTY={cmd}")
@@ -1621,7 +2374,12 @@ def cmd_trigger(args: argparse.Namespace) -> int:
 
     if trigger == "window_open_then_tmux_kinit":
         app_alive = False
-        if manifest.get("app_mode") == "window" and manifest.get("app_pid"):
+        expected_backend = "simulated" if args.backend == "simulated" else "ghostty"
+        if (
+            manifest.get("app_mode") == "window"
+            and manifest.get("app_pid")
+            and manifest.get("terminal_backend") == expected_backend
+        ):
             try:
                 os.kill(int(manifest["app_pid"]), 0)
                 app_alive = _has_visible_app_window(int(manifest["app_pid"]))
@@ -1633,6 +2391,8 @@ def cmd_trigger(args: argparse.Namespace) -> int:
                 mode="window",
                 locked=False,
                 preserve_defaults=False,
+                no_activate=(args.backend == "simulated" or no_activate),
+                simulated_terminal=(args.backend == "simulated"),
             )
             rc = cmd_launch_app(launch_args)
             if rc != 0:
@@ -1643,6 +2403,14 @@ def cmd_trigger(args: argparse.Namespace) -> int:
     tmux_bin = find_executable("tmux")
     if not tmux_bin:
         raise RuntimeError("tmux not found")
+
+    if args.backend == "simulated":
+        sock_path, host_pid = _ensure_pty_host(run_dir, manifest)
+        manifest["terminal_backend"] = "simulated"
+        manifest["terminal_sock"] = str(sock_path)
+        manifest["pty_host_pid"] = host_pid
+        save_manifest(run_dir, manifest)
+        _pty_host_call(sock_path, {"cmd": "stop_session", "session_key": "direct"})
 
     subcmd_map = {
         "tmux_kinit": "kinit",
@@ -1686,32 +2454,62 @@ def cmd_trigger(args: argparse.Namespace) -> int:
     manual_cmd = f'TMUX_TMPDIR="{manifest["tmux_tmpdir"]}" {attach_cmd}'
 
     if not attached:
-        if args.backend == "manual":
+        if args.backend == "simulated":
+            sock_path = Path(manifest["terminal_sock"])
+            _pty_host_call(
+                sock_path,
+                {
+                    "cmd": "spawn",
+                    "session_key": "tmux",
+                    "stop_others": False,
+                    "title": "tmux",
+                    "argv": ["/bin/bash", str(run_dir / "attach-tmux.sh")],
+                    "env": {
+                        "TMUX_TMPDIR": manifest["tmux_tmpdir"],
+                        "TERM": "xterm-256color",
+                        "LC_CTYPE": "UTF-8",
+                    },
+                },
+            )
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if _tmux_has_client(tmux_bin, manifest):
+                    attached = True
+                    break
+                time.sleep(0.1)
+            if not attached:
+                try:
+                    _pty_host_call(sock_path, {"cmd": "stop_session", "session_key": "tmux"}, timeout=1.0)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                raise RuntimeError("pty-host spawned attach-tmux.sh, but tmux client did not attach")
+        elif args.backend == "manual":
             print("TRIGGER_MODE=manual")
             print(f"RUN_IN_GHOSTTY={manual_cmd}")
             return 3
-        ok, info = _open_ghostty_window(
-            attach_cmd, [f'TMUX_TMPDIR={manifest["tmux_tmpdir"]}']
-        )
-        if not ok:
-            if args.backend == "auto":
-                print(f"TRIGGER_MODE=manual reason={info}")
-                print(f"RUN_IN_GHOSTTY={manual_cmd}")
-                return 3
-            raise RuntimeError(f"Ghostty AppleScript failed: {info}")
-        manifest["ghostty_window_id"] = info
-        save_manifest(run_dir, manifest)
-        # Wait for tmux client attach
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            if _tmux_has_client(tmux_bin, manifest):
-                attached = True
-                break
-            time.sleep(0.1)
-        if not attached:
-            raise RuntimeError("Ghostty opened E2E window, but tmux client did not attach")
+        else:
+            ok, info = _open_ghostty_window(
+                attach_cmd, [f'TMUX_TMPDIR={manifest["tmux_tmpdir"]}']
+            )
+            if not ok:
+                if args.backend == "auto":
+                    print(f"TRIGGER_MODE=manual reason={info}")
+                    print(f"RUN_IN_GHOSTTY={manual_cmd}")
+                    return 3
+                raise RuntimeError(f"Ghostty AppleScript failed: {info}")
+            manifest["ghostty_window_id"] = info
+            save_manifest(run_dir, manifest)
+            # Wait for tmux client attach
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if _tmux_has_client(tmux_bin, manifest):
+                    attached = True
+                    break
+                time.sleep(0.1)
+            if not attached:
+                raise RuntimeError("Ghostty opened E2E window, but tmux client did not attach")
     else:
-        if args.backend != "manual":
+        if args.backend not in ("manual", "simulated"):
             _activate_ghostty_window(manifest.get("ghostty_window_id"))
 
     if trigger == "tmux_plain_shell":
@@ -1908,42 +2706,138 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if not klist_ok:
             failures.append("klist did not confirm synthetic ticket for alice@EXAMPLE.COM")
 
+    backend = str(manifest.get("terminal_backend") or "ghostty")
+    err_log = run_dir / "termvault.err.log"
+    by_backend = verify_cfg.get("log_must_contain_by_backend") or {}
+    required_needles = list(verify_cfg.get("log_must_contain", [])) + list(by_backend.get(backend, []))
+    any_needles = verify_cfg.get("log_must_contain_any") or []
+    expected_frontmost = verify_cfg.get("assert_frontmost_bundle_id")
+    reactivate_marker = (
+        f"E2E_SIMULATED_REACTIVATE pid={manifest.get('pty_host_pid')}"
+        if expected_frontmost and backend == "simulated"
+        else ""
+    )
+    if reactivate_marker:
+        required_needles.append(reactivate_marker)
+
+    def _read_log_slice() -> str:
+        if not err_log.is_file():
+            return ""
+        with open(err_log, "rb") as fh:
+            fh.seek(log_offset)
+            return fh.read().decode("utf-8", errors="replace")
+
+    log_slice = _read_log_slice()
+    if required_needles or any_needles:
+        log_deadline = time.monotonic() + min(float(args.timeout), 3.0)
+        while time.monotonic() < log_deadline:
+            missing_req = any(n not in log_slice for n in required_needles)
+            missing_any = bool(any_needles) and not any(n in log_slice for n in any_needles)
+            if not missing_req and not missing_any:
+                break
+            time.sleep(0.1)
+            log_slice = _read_log_slice()
+
     frontmost_bundle_ok: Optional[bool] = None
     observed_frontmost_bundle_id: Optional[str] = None
-    expected_frontmost = verify_cfg.get("assert_frontmost_bundle_id")
     if expected_frontmost:
-        deadline = time.monotonic() + 2.0
-        while True:
-            observed_frontmost_bundle_id = _frontmost_bundle_id()
-            if observed_frontmost_bundle_id == expected_frontmost:
-                frontmost_bundle_ok = True
-                break
-            if time.monotonic() >= deadline:
-                frontmost_bundle_ok = False
+        if backend == "simulated":
+            deadline = time.monotonic() + 2.0
+            visual_hijack = False
+            min_z_seen: Any = None
+            cmp_z_seen: Any = None
+            while True:
+                observed_frontmost_bundle_id = _frontmost_bundle_id()
+                no_hijack = observed_frontmost_bundle_id != E2E_BUNDLE_ID
+                if manifest.get("app_pid") and observed_frontmost_bundle_id:
+                    win_info = _inspect_onscreen_windows(int(manifest["app_pid"]), observed_frontmost_bundle_id)
+                    min_z_seen = win_info.get("min_target_z")
+                    cmp_z_seen = win_info.get("compare_normal_z")
+                    visual_hijack = (
+                        min_z_seen is not None
+                        and cmp_z_seen is not None
+                        and int(min_z_seen) < int(cmp_z_seen)
+                    )
+                else:
+                    visual_hijack = False
+                if no_hijack and not visual_hijack:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.15)
+            reactivate_ok = reactivate_marker in log_slice
+            frontmost_bundle_ok = no_hijack and not visual_hijack and reactivate_ok
+            if not no_hijack:
                 failures.append(
-                    f"expected frontmost bundle {expected_frontmost}, got {observed_frontmost_bundle_id!r}"
+                    f"TermVault E2E hijacked foreground in simulated mode (frontmost={observed_frontmost_bundle_id!r})"
                 )
-                break
-            time.sleep(0.2)
+            if visual_hijack:
+                failures.append(
+                    f"TermVault E2E visually raised above {observed_frontmost_bundle_id} "
+                    f"(min_target_z={min_z_seen} compare_normal_z={cmp_z_seen})"
+                )
+            if not reactivate_ok:
+                failures.append(f"log missing expected simulated reactivate marker: {reactivate_marker}")
+        else:
+            deadline = time.monotonic() + 2.0
+            while True:
+                observed_frontmost_bundle_id = _frontmost_bundle_id()
+                if observed_frontmost_bundle_id == expected_frontmost:
+                    frontmost_bundle_ok = True
+                    break
+                if time.monotonic() >= deadline:
+                    frontmost_bundle_ok = False
+                    failures.append(
+                        f"expected frontmost bundle {expected_frontmost}, got {observed_frontmost_bundle_id!r}"
+                    )
+                    break
+                time.sleep(0.2)
 
     main_window_behind_ok: Optional[bool] = None
     behind_bundle = verify_cfg.get("assert_main_window_behind_bundle_id")
     if behind_bundle and manifest.get("app_pid"):
-        deadline = time.monotonic() + 2.0
-        while True:
-            win_info = _inspect_onscreen_windows(int(manifest["app_pid"]), behind_bundle)
-            main_z = win_info.get("target_main_z")
-            cmp_z = win_info.get("compare_normal_z")
-            if main_z is None or (cmp_z is not None and int(cmp_z) < int(main_z)):
-                main_window_behind_ok = True
-                break
-            if time.monotonic() >= deadline:
-                main_window_behind_ok = False
-                failures.append(
-                    f"expected TermVault E2E main window behind {behind_bundle}, got target_main_z={main_z} compare_normal_z={cmp_z}"
-                )
-                break
-            time.sleep(0.2)
+        if backend == "simulated":
+            deadline = time.monotonic() + 2.0
+            while True:
+                observed = _frontmost_bundle_id()
+                if observed == E2E_BUNDLE_ID:
+                    main_window_behind_ok = False
+                    if time.monotonic() >= deadline:
+                        failures.append(
+                            f"expected TermVault E2E behind frontmost app in simulated mode, got frontmost={observed!r}"
+                        )
+                        break
+                    time.sleep(0.15)
+                    continue
+                win_info = _inspect_onscreen_windows(int(manifest["app_pid"]), observed)
+                main_z = win_info.get("target_main_z")
+                cmp_z = win_info.get("compare_normal_z")
+                if main_z is None or (bool(observed) and cmp_z is not None and int(cmp_z) < int(main_z)):
+                    main_window_behind_ok = True
+                    break
+                if time.monotonic() >= deadline:
+                    main_window_behind_ok = False
+                    failures.append(
+                        f"expected TermVault E2E main window behind {observed!r}, got target_main_z={main_z} compare_normal_z={cmp_z}"
+                    )
+                    break
+                time.sleep(0.15)
+        else:
+            deadline = time.monotonic() + 2.0
+            while True:
+                win_info = _inspect_onscreen_windows(int(manifest["app_pid"]), behind_bundle)
+                main_z = win_info.get("target_main_z")
+                cmp_z = win_info.get("compare_normal_z")
+                if main_z is None or (cmp_z is not None and int(cmp_z) < int(main_z)):
+                    main_window_behind_ok = True
+                    break
+                if time.monotonic() >= deadline:
+                    main_window_behind_ok = False
+                    failures.append(
+                        f"expected TermVault E2E main window behind {behind_bundle}, got target_main_z={main_z} compare_normal_z={cmp_z}"
+                    )
+                    break
+                time.sleep(0.2)
 
     data_dir = Path(manifest["data_dir"])
     cli_status: Optional[Dict[str, Any]] = None
@@ -2138,17 +3032,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if bool(res_obj.get("ok")) != bool(sign_cfg["ok"]):
                 failures.append(f"ssh-agent-sign expected ok={sign_cfg['ok']}, got {res_obj.get('ok')} ({res_obj.get('error', '')})")
 
-    err_log = run_dir / "termvault.err.log"
-    log_slice = ""
-    if err_log.is_file():
-        with open(err_log, "rb") as fh:
-            fh.seek(log_offset)
-            log_slice = fh.read().decode("utf-8", errors="replace")
-
     matched_lines: List[str] = []
     for needle in verify_cfg.get("log_must_contain", []):
         if needle not in log_slice:
             failures.append(f"log missing expected text: {needle}")
+        else:
+            for line in log_slice.splitlines():
+                if needle in line and line not in matched_lines:
+                    matched_lines.append(line)
+
+    by_backend = verify_cfg.get("log_must_contain_by_backend") or {}
+    for needle in by_backend.get(backend, []):
+        if needle not in log_slice:
+            failures.append(f"log missing expected text for backend={backend}: {needle}")
         else:
             for line in log_slice.splitlines():
                 if needle in line and line not in matched_lines:
@@ -2172,6 +3068,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     scan_paths = [
         run_dir / "termvault.err.log",
+        run_dir / "pty-host.log",
         run_dir / "manifest.json",
         run_dir / "kdc.log",
         run_dir / "ssh-server.log",
@@ -2248,13 +3145,17 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
     for key, kind in (
         ("ssh_sign_pid", "ssh-agent-sign"),
+        ("pty_host_pid", "pty-host"),
         ("app_pid", "app"),
         ("kdc_pid", "kdc"),
         ("ssh_pid", "ssh-server"),
     ):
         pid_val = manifest.get(key)
         if isinstance(pid_val, int) and _process_belongs_to_sandbox(pid_val, run_dir, kind):
-            _kill_pid(pid_val, kind)
+            if kind == "pty-host":
+                _stop_pty_host_gracefully(manifest.get("terminal_sock") or (run_dir / "e2e-terminal.sock"), pid_val)
+            else:
+                _kill_pid(pid_val, kind)
 
     _close_ghostty_window(manifest.get("direct_ghostty_window_id"))
     _close_ghostty_window(manifest.get("ghostty_window_id"))
@@ -2299,6 +3200,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             "mkey",
             "principal*",
             "*.ccache",
+            "e2e-terminal.sock",
+            "pty-host.ready",
             f"{E2E_APP_NAME}.app",
             "data",
             "tmux-tmp",
@@ -2310,7 +3213,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 else:
                     match.unlink(missing_ok=True)
         if manifest_path.is_file() and not manifest_path.is_symlink() and isinstance(manifest, dict):
-            for key in ("ssh_sign_pid", "app_pid", "kdc_pid", "ssh_pid"):
+            for key in ("ssh_sign_pid", "pty_host_pid", "app_pid", "kdc_pid", "ssh_pid"):
                 manifest[key] = None
             save_manifest(run_dir, manifest)
         keep_marker = run_dir / ".keep-logs"
@@ -2614,6 +3517,9 @@ def _process_belongs_to_sandbox(pid: int, run_dir: Path, kind: str) -> bool:
     if kind == "kdc":
         if comm != KDC_BIN:
             return False
+    elif kind == "pty-host":
+        if not Path(comm).name.lower().startswith("python"):
+            return False
     elif kind in ("ssh-server", "ssh-agent-sign"):
         if Path(comm).name != "tv-e2e-fixture":
             return False
@@ -2636,6 +3542,10 @@ def _process_belongs_to_sandbox(pid: int, run_dir: Path, kind: str) -> bool:
 
     if kind == "kdc":
         return _has_flag_value(tokens, "-c", {f"{root}/krb5.conf" for root in valid_roots})
+    if kind == "pty-host":
+        return "pty-host" in tokens and _has_flag_value(
+            tokens, "--socket", {f"{root}/e2e-terminal.sock" for root in valid_roots}
+        )
     if kind == "ssh-server":
         return "ssh-server" in tokens and _has_flag_value(
             tokens, "--ready-file", {f"{root}/ssh-server.ready" for root in valid_roots}
@@ -2670,6 +3580,7 @@ def _sandbox_last_activity(run_dir: Path, manifest: Dict[str, Any]) -> float:
 def _sandbox_has_live_bound_process(run_dir: Path, manifest: Dict[str, Any]) -> bool:
     pid_specs = (
         ("ssh_sign_pid", "ssh-agent-sign"),
+        ("pty_host_pid", "pty-host"),
         ("app_pid", "app"),
         ("kdc_pid", "kdc"),
         ("ssh_pid", "ssh-server"),
@@ -2830,6 +3741,7 @@ def _cleanup_orphan_sandbox(
                     return
                 pid_specs = (
                     ("ssh_sign_pid", "ssh-agent-sign"),
+                    ("pty_host_pid", "pty-host"),
                     ("app_pid", "app"),
                     ("kdc_pid", "kdc"),
                     ("ssh_pid", "ssh-server"),
@@ -2839,7 +3751,13 @@ def _cleanup_orphan_sandbox(
                     if isinstance(pid_val, int) and _process_belongs_to_sandbox(
                         pid_val, run_dir, kind
                     ):
-                        _kill_pid(pid_val, f"orphan-{key}")
+                        if kind == "pty-host":
+                            _stop_pty_host_gracefully(
+                                manifest.get("terminal_sock") or (run_dir / "e2e-terminal.sock"),
+                                pid_val,
+                            )
+                        else:
+                            _kill_pid(pid_val, f"orphan-{key}")
                 for win_key in ("direct_ghostty_window_id", "ghostty_window_id"):
                     win_id = manifest.get(win_key)
                     if isinstance(win_id, str) and win_id:
@@ -3033,7 +3951,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--locked", action="store_true", help="Disable wrapper auto-unlock")
     p_launch.add_argument("--preserve-defaults", action="store_true", help="Keep E2E defaults across relaunch")
     p_launch.add_argument("--no-activate", action="store_true", help="Do not bring TermVault E2E to the foreground on launch")
+    p_launch.add_argument("--simulated-terminal", action="store_true", help="Use headless pty-host terminal backend (implies --no-activate)")
     p_launch.set_defaults(func=cmd_launch_app)
+
+    p_pty = sub.add_parser("pty-host", help="Run single-threaded headless PTY terminal host for non-intrusive E2E")
+    p_pty.add_argument("--run-dir", required=True)
+    p_pty.add_argument("--socket", required=True)
+    p_pty.set_defaults(func=cmd_pty_host)
 
     p_screen = sub.add_parser("check-screen", help="Check whether macOS session screen is locked")
     p_screen.set_defaults(func=cmd_check_screen)
@@ -3053,7 +3977,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_trigger.add_argument("--case", required=True)
     p_trigger.add_argument(
         "--backend",
-        choices=["auto", "ghostty-applescript", "manual"],
+        choices=["auto", "simulated", "ghostty-applescript", "manual"],
         default="auto",
     )
     p_trigger.add_argument("--no-activate", action="store_true", help="Do not activate TermVault E2E in window triggers")

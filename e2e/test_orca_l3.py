@@ -561,6 +561,7 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                 harness_fn=fake_harness,
                 orca_client=client,
                 manage_prod_app=True,
+                terminal_backend="ghostty",
             )
         self.assertEqual(res["status"], "PASS")
         self.assertLess(order.index("harness:cleanup"), order.index("resume"))
@@ -585,6 +586,7 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                     tree_by_call=["window Quick Access\n  text 远端会话 Raw 模式\n  row kinit alice\n"]
                 ),
                 manage_prod_app=True,
+                terminal_backend="ghostty",
             )
         self.assertIn("resume", order)
         self.assertTrue(any("cleanup" in n for n in res2["notes"]))
@@ -607,6 +609,7 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                     tree_by_call=["window Quick Access\n  text 远端会话 Raw 模式\n  row kinit alice\n"]
                 ),
                 manage_prod_app=True,
+                terminal_backend="ghostty",
             )
         self.assertLess(order.index("harness:cleanup"), order.index("resume-raise"))
         self.assertTrue(any("resume" in n for n in res3["notes"]))
@@ -647,6 +650,7 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                     harness_fn=fake_harness,
                     orca_client=FakeOrcaClient(),
                     manage_prod_app=True,
+                    terminal_backend="ghostty",
                 )
         cleanup_calls = [c for c in calls if c[0] == "cleanup"]
         self.assertEqual(len(cleanup_calls), 1)
@@ -740,6 +744,7 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                     harness_fn=h,
                     orca_client=client,
                     manage_prod_app=False,
+                    terminal_backend="ghostty",
                 )
         self.assertEqual(res["status"], "BLOCKED")
         self.assertEqual(res["exit_code"], 3)
@@ -809,12 +814,79 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                     harness_fn=h,
                     orca_client=FakeOrcaClient(),
                     manage_prod_app=False,
+                    terminal_backend="ghostty",
                 )
         self.assertEqual(res["status"], "FAIL")
         self.assertEqual(res["exit_code"], 1)
         self.assertEqual(res["cases"][0]["status"], "FAIL")
         self.assertNotIn("TCC BLOCKED", res["cases"][0]["observation"])
         self.assertIn("--manage-prod-app", res["cases"][0]["observation"])
+
+    def test_simulated_backend_uses_headless_flags_and_never_pauses_prod(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0, run_dir="/tmp/tv-e2e.sim")
+        client = FakeOrcaClient(
+            tree_by_call=[
+                "window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n",
+                "window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n",
+                "window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n",
+            ]
+        )
+        with (
+            mock.patch.object(orca_l3, "_pause_prod_app") as mock_pause,
+            mock.patch.object(orca_l3.harness, "_frontmost_bundle_id", return_value="com.stablyai.orca"),
+        ):
+            res = orca_l3.run_terminal_hud_suite(
+                cases=[_sample_hud_cases()[0], _sample_hud_cases()[1], _sample_hud_cases()[3]],
+                harness_fn=h,
+                orca_client=client,
+                manage_prod_app=True,
+                terminal_backend="simulated",
+            )
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["terminal_backend"], "simulated")
+        mock_pause.assert_not_called()
+        launch_calls = [c for c in h.calls if c[0] == "launch-app"]
+        self.assertEqual(len(launch_calls), 2)
+        for lc in launch_calls:
+            self.assertIn("--no-activate", lc)
+            self.assertIn("--simulated-terminal", lc)
+        trig_calls = [c for c in h.calls if c[0] == "trigger"]
+        self.assertEqual(len(trig_calls), 3)
+        for tc in trig_calls:
+            self.assertEqual(tc[tc.index("--backend") + 1], "simulated")
+            self.assertIn("--no-activate", tc)
+
+    def test_simulated_backend_fails_on_foreground_hijack_and_ignores_ax_untrusted(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0, run_dir="/tmp/tv-e2e.hijack")
+        with mock.patch.object(orca_l3.harness, "_frontmost_bundle_id", return_value=orca_l3.E2E_BUNDLE_ID):
+            res = orca_l3.run_terminal_hud_suite(
+                cases=[_sample_hud_cases()[0]],
+                harness_fn=h,
+                orca_client=FakeOrcaClient(tree_by_call=["window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n"]),
+                terminal_backend="simulated",
+            )
+        self.assertEqual(res["status"], "FAIL")
+        self.assertIn("foreground hijack", res["cases"][0]["evidence"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "termvault.err.log").write_text(
+                "[INFO] [AppModel] TermVault initialized axTrusted=false\n",
+                encoding="utf-8",
+            )
+            h2 = FakeHarnessRunner(preflight_rc=0, run_dir=tmp)
+            with (
+                mock.patch.object(orca_l3.harness, "_is_screen_locked", return_value=False),
+                mock.patch.object(orca_l3, "_safe_wait_for_banner", return_value=""),
+            ):
+                res2 = orca_l3.run_terminal_hud_suite(
+                    cases=[_sample_hud_cases()[3]],
+                    harness_fn=h2,
+                    orca_client=FakeOrcaClient(),
+                    terminal_backend="simulated",
+                )
+        self.assertEqual(res2["status"], "FAIL")
+        self.assertNotEqual(res2["exit_code"], 3)
+        self.assertNotIn("TCC BLOCKED", res2["cases"][0]["observation"])
 
 
 class TestPrepareAppWindowSession(unittest.TestCase):

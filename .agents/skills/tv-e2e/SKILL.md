@@ -21,11 +21,11 @@ description: Run TermVault isolated L3 desktop E2E tests in the background via O
    - 运行 `make check && make test-e2e-headless`。
 
 4. **默认主通道：Orca 后台静默 L3（严禁 `--restore-window`）**
-   - **`terminal_hud`（Run B）**：直接执行确定性脚本：
+   - **`terminal_hud`（Run B）**：直接执行确定性脚本（默认 `--terminal-backend simulated`，零 Ghostty 窗口、零焦点抢占、与正式版零冲突）：
      ```bash
      python3 -B e2e/orca_l3.py run --suite terminal_hud --allow-locked-defer
      ```
-     （仅操作 `io.termvault.app.e2e`，回车前自动核验横幅与首位条目。）
+     （仅操作 `io.termvault.app.e2e`，回车前自动核验横幅与首位条目；如需显式跑真实 Ghostty 窗口可加 `--terminal-backend ghostty`。）
    - **`app_window`（Run A）**：执行 `python3 -B e2e/orca_l3.py run --suite app_window --allow-locked-defer` 拉起沙盒后，按 [`e2e/ORCA_L3_PROTOCOL.md`](../../../e2e/ORCA_L3_PROTOCOL.md) 在后台通过 `orca computer` 顺序完成 12 条主窗口用例（敏感输入走 `--value-stdin` / `--text-stdin` 或 `stage-clipboard`）。
    - **`all`**：使用各自独立 `RUN_DIR` 顺序完成 Run B 与 Run A。
 

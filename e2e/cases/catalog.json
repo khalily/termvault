@@ -186,9 +186,16 @@
         "check_klist": false,
         "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
         "log_must_contain": [
-          "Detected prompt",
-          "Injected entry=kinit via Ghostty AppleScript"
+          "Detected prompt"
         ],
+        "log_must_contain_by_backend": {
+          "simulated": [
+            "Injected entry=kinit via simulated Ghostty channel"
+          ],
+          "ghostty": [
+            "Injected entry=kinit via Ghostty AppleScript"
+          ]
+        },
         "log_must_contain_any": [
           "key=direct-ax|",
           "key=direct-title|"
@@ -218,9 +225,16 @@
         "ccache_file": "direct_kinit.ccache",
         "assert_frontmost_bundle_id": "com.mitchellh.ghostty",
         "log_must_contain": [
-          "Detected prompt",
-          "Injected entry=kinit via Ghostty AppleScript"
+          "Detected prompt"
         ],
+        "log_must_contain_by_backend": {
+          "simulated": [
+            "Injected entry=kinit via simulated Ghostty channel"
+          ],
+          "ghostty": [
+            "Injected entry=kinit via Ghostty AppleScript"
+          ]
+        },
         "log_must_not_contain": [
           "Fallback concealed copy"
         ]

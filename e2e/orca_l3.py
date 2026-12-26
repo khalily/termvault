@@ -442,11 +442,13 @@ def run_terminal_hud_suite(
     orca_client: Any = None,
     allow_locked_defer: bool = False,
     manage_prod_app: bool = False,
+    terminal_backend: str = "simulated",
 ) -> Dict[str, Any]:
     """Deterministically execute `terminal_hud` (`cua_required`) cases in the background."""
     started_at = datetime.now(timezone.utc).isoformat()
     result: Dict[str, Any] = {
         "suite": "terminal_hud",
+        "terminal_backend": terminal_backend,
         "started_at": started_at,
         "status": "FAIL",
         "exit_code": 1,
@@ -506,7 +508,10 @@ def run_terminal_hud_suite(
             result["notes"].append(f"probe failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()[:240]}")
             return result
 
-        launch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "background"], timeout=60.0)
+        launch_args = ["launch-app", "--run-dir", run_dir, "--mode", "background"]
+        if terminal_backend == "simulated":
+            launch_args.extend(["--no-activate", "--simulated-terminal"])
+        launch = harness_fn(launch_args, timeout=60.0)
         if launch.returncode != 0:
             result["status"] = "BLOCKED" if launch.returncode == 4 else "FAIL"
             result["exit_code"] = launch.returncode or 1
@@ -520,12 +525,21 @@ def run_terminal_hud_suite(
             active_case_rec = entry_rec
             result["cases"].append(entry_rec)
 
-            if manage_prod_app and case_id in ("direct_ssh_remote_kinit", "direct_ghostty_kinit") and not prod_paused:
+            if (
+                terminal_backend == "ghostty"
+                and manage_prod_app
+                and case_id in ("direct_ssh_remote_kinit", "direct_ghostty_kinit")
+                and not prod_paused
+            ):
                 paused, note = _pause_prod_app()
                 prod_paused = paused
                 result["notes"].append(f"prod app pause before {case_id}: {note}")
 
-            trig = harness_fn(["trigger", "--run-dir", run_dir, "--case", case_id, "--backend", "auto"], timeout=60.0)
+            if terminal_backend == "simulated":
+                trig_args = ["trigger", "--run-dir", run_dir, "--case", case_id, "--backend", "simulated", "--no-activate"]
+            else:
+                trig_args = ["trigger", "--run-dir", run_dir, "--case", case_id, "--backend", "auto"]
+            trig = harness_fn(trig_args, timeout=60.0)
             if trig.returncode == 3:
                 entry_rec["status"] = "BLOCKED"
                 entry_rec["observation"] = "TRIGGER_MODE=manual (Ghostty Automation permission or manual command required)"
@@ -553,7 +567,11 @@ def run_terminal_hud_suite(
                                 result["status"] = "BLOCKED"
                                 result["exit_code"] = 4
                             return result
-                        if case_id == "direct_ssh_remote_kinit" and _read_latest_ax_trusted(run_dir) is False:
+                        if (
+                            terminal_backend == "ghostty"
+                            and case_id == "direct_ssh_remote_kinit"
+                            and _read_latest_ax_trusted(run_dir) is False
+                        ):
                             if not _has_detected_prompt_since_case_offset(run_dir, case_id):
                                 entry_rec["status"] = "BLOCKED"
                                 obs = (
@@ -609,6 +627,11 @@ def run_terminal_hud_suite(
             if ver.returncode != 0:
                 entry_rec["evidence"] = (ver.stderr or ver.stdout).strip()[:240]
                 return result
+            if terminal_backend == "simulated":
+                frontmost = harness._frontmost_bundle_id()
+                if frontmost == E2E_BUNDLE_ID:
+                    entry_rec["evidence"] = f"foreground hijack detected: frontmost={frontmost}"
+                    return result
             entry_rec["status"] = "PASS"
             entry_rec["evidence"] = (ver.stdout or "VERIFY_OK=true").strip()[:200]
             active_case_rec = None
@@ -617,7 +640,10 @@ def run_terminal_hud_suite(
                 (case.get("trigger") == "window_open_then_tmux_kinit" or cua_cfg.get("expect_only_hud_window"))
                 and idx + 1 < len(cases)
             ):
-                relaunch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "background"], timeout=60.0)
+                relaunch_args = ["launch-app", "--run-dir", run_dir, "--mode", "background"]
+                if terminal_backend == "simulated":
+                    relaunch_args.extend(["--no-activate", "--simulated-terminal"])
+                relaunch = harness_fn(relaunch_args, timeout=60.0)
                 if relaunch.returncode != 0:
                     result["status"] = "BLOCKED" if relaunch.returncode == 4 else "FAIL"
                     result["exit_code"] = relaunch.returncode or 1
@@ -790,6 +816,7 @@ def run_cli_plan(
     dry_run: bool,
     allow_locked_defer: bool,
     manage_prod_app: bool = False,
+    terminal_backend: str = "simulated",
 ) -> Tuple[int, Dict[str, Any]]:
     resolved_suite = suite
     route_info: Dict[str, Any] = {}
@@ -839,6 +866,7 @@ def run_cli_plan(
             orca_client=client,
             allow_locked_defer=allow_locked_defer,
             manage_prod_app=manage_prod_app,
+            terminal_backend=terminal_backend,
         )
         sections.append(hud_res)
         if hud_res["exit_code"] != 0:
@@ -944,6 +972,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         allow_locked_defer=args.allow_locked_defer,
         manage_prod_app=args.manage_prod_app,
+        terminal_backend=args.terminal_backend,
     )
     if args.json_out:
         out = Path(args.json_out)
@@ -970,6 +999,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--base", default="main")
     p_run.add_argument("--allow-locked-defer", action="store_true")
     p_run.add_argument("--manage-prod-app", action="store_true")
+    p_run.add_argument("--terminal-backend", choices=["simulated", "ghostty"], default="simulated")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json-out", default="")
     p_run.add_argument("--md-out", default="")

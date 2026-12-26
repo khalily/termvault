@@ -124,4 +124,19 @@ final class BackgroundWindowParkerTests: XCTestCase {
         parker.handleAppDidResignActive()
         XCTAssertEqual(main.events, ["orderOut", "makeKeyAndOrderFront"])
     }
+
+    func testParksSubNormalBackgroundWindowLevelInNonActivatingE2EMode() {
+        let bgLevel = E2ERuntimeConfig.backgroundWindowLevel
+        let hud = FakeWindow(id: "hud", isVisible: false, level: bgLevel)
+        let main = FakeWindow(id: "main", isVisible: true, level: bgLevel)
+        let normal = FakeWindow(id: "normal", isVisible: true, level: .normal)
+
+        let parker = BackgroundWindowParker(normalWindowLevel: bgLevel)
+        parker.parkIfNeeded(appIsActive: false, candidates: [hud, main, normal], excluding: hud)
+
+        XCTAssertEqual(main.events, ["orderOut"])
+        XCTAssertEqual(hud.events, [])
+        XCTAssertEqual(normal.events, [])
+        XCTAssertTrue(parker.hasParkedWindows)
+    }
 }

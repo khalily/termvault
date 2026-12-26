@@ -1071,4 +1071,65 @@ final class PromptWatcherTests: XCTestCase {
         XCTAssertEqual(snap.terminal.pid, 1705)
         XCTAssertEqual(snap.autoPromptKey, "direct|/dev/ttys029|1705")
     }
+
+    @MainActor
+    func testWatcherSimulatedFrontmostProviderDetectsAndResetsGate() {
+        final class ProviderBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var frontmost: FrontmostAppSnapshot?
+            func get() -> FrontmostAppSnapshot? { lock.lock(); defer { lock.unlock() }; return frontmost }
+            func set(_ val: FrontmostAppSnapshot?) { lock.lock(); frontmost = val; lock.unlock() }
+        }
+
+        let box = ProviderBox()
+        box.set(FrontmostAppSnapshot(pid: 900, bundleID: "com.mitchellh.ghostty", name: "Ghostty"))
+
+        let rows = TTYInspector.parseProcessTable(
+            """
+            900 1 ?? S /Applications/Ghostty.app/Contents/MacOS/Ghostty /Applications/Ghostty.app/Contents/MacOS/Ghostty
+            901 900 ttys099 S+ /usr/bin/kinit /usr/bin/kinit alice@EXAMPLE.COM
+            """
+        )
+
+        let watcher = TerminalPromptWatcher()
+        watcher.inspectionProbes = TTYInspectionProbes(
+            scanProcessTable: { rows },
+            isSecureInputActive: { _ in false },
+            readTTYFlags: { tty in tty == "/dev/ttys099" ? (isCanon: true, isEcho: false) : nil },
+            resolveTmuxActivePane: { _ in nil },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+        watcher.simulatedFrontmostProvider = { box.get() }
+
+        let detectedFirst = expectation(description: "first simulated prompt detected")
+        let detectedSecond = expectation(description: "second simulated prompt detected after nil reset")
+        var callCount = 0
+        watcher.onPromptDetected = { info, key in
+            callCount += 1
+            XCTAssertEqual(info.appPID, 900)
+            XCTAssertEqual(info.tty, "/dev/ttys099")
+            XCTAssertEqual(key, "direct|/dev/ttys099|901")
+            if callCount == 1 {
+                detectedFirst.fulfill()
+            } else if callCount == 2 {
+                detectedSecond.fulfill()
+            }
+        }
+
+        watcher.start()
+        defer { watcher.stop() }
+        wait(for: [detectedFirst], timeout: 2.0)
+
+        box.set(nil)
+        let waitReset = expectation(description: "gate reset tick")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            waitReset.fulfill()
+        }
+        wait(for: [waitReset], timeout: 1.5)
+
+        box.set(FrontmostAppSnapshot(pid: 900, bundleID: "com.mitchellh.ghostty", name: "Ghostty"))
+        wait(for: [detectedSecond], timeout: 2.0)
+        XCTAssertEqual(callCount, 2)
+    }
 }

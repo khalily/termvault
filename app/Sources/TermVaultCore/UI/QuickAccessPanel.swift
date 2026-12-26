@@ -59,10 +59,13 @@ extension NSWindow: WindowControllable {
 /// another app (e.g., Ghostty), so macOS does not pull the main window in front of the terminal.
 @MainActor
 public final class BackgroundWindowParker {
+    private let normalWindowLevel: NSWindow.Level
     private var parkedWindows: [WindowControllable] = []
     private var pendingRestoreOnResignActive = false
 
-    public init() {}
+    public init(normalWindowLevel: NSWindow.Level = .normal) {
+        self.normalWindowLevel = normalWindowLevel
+    }
 
     public var hasParkedWindows: Bool {
         !parkedWindows.isEmpty
@@ -82,7 +85,7 @@ public final class BackgroundWindowParker {
             if let panel, win === panel {
                 return false
             }
-            return win.isVisible && !win.isMiniaturized && win.level == .normal
+            return win.isVisible && !win.isMiniaturized && win.level == normalWindowLevel
         }
         guard !targets.isEmpty else { return }
         for win in targets {
@@ -136,15 +139,20 @@ public final class QuickAccessPanelController {
     public static let panelAccessibilityIdentifier = "termvault.quick-access-hud"
 
     private let model: AppModel
-    private let parker = BackgroundWindowParker()
+    private let nonActivatingPresentation: Bool
+    private let parker: BackgroundWindowParker
     private var panel: FloatingHUDPanel?
     private var resignObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
 
     public var isVisible: Bool { panel?.isVisible ?? false }
 
-    public init(model: AppModel) {
+    public init(model: AppModel, nonActivatingPresentation: Bool = false) {
         self.model = model
+        self.nonActivatingPresentation = nonActivatingPresentation
+        self.parker = BackgroundWindowParker(
+            normalWindowLevel: nonActivatingPresentation ? E2ERuntimeConfig.backgroundWindowLevel : .normal
+        )
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
@@ -175,9 +183,16 @@ public final class QuickAccessPanelController {
             p.setAccessibilityIdentifier(Self.panelAccessibilityIdentifier)
             p.setAccessibilityRole(.window)
             p.setAccessibilitySubrole(.floatingWindow)
-            p.isFloatingPanel = true
-            p.level = .floating
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+            if nonActivatingPresentation {
+                p.isFloatingPanel = false
+                p.hidesOnDeactivate = false
+                p.level = E2ERuntimeConfig.backgroundWindowLevel
+                p.collectionBehavior = [.transient]
+            } else {
+                p.isFloatingPanel = true
+                p.level = .floating
+                p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+            }
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = true
@@ -207,9 +222,13 @@ public final class QuickAccessPanelController {
             )
             model.hudSessionID = UUID()
             model.isQuickAccessVisible = true
-            NSApp.activate(ignoringOtherApps: true)
-            p.orderFrontRegardless()
-            p.makeKeyAndOrderFront(nil)
+            if nonActivatingPresentation {
+                p.orderBack(nil)
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+                p.orderFrontRegardless()
+                p.makeKeyAndOrderFront(nil)
+            }
         }
     }
 
@@ -226,12 +245,20 @@ public final class QuickAccessPanelController {
             candidates: NSApp.windows,
             excluding: p
         )
-        NSApp.activate(ignoringOtherApps: true)
-        p.orderFrontRegardless()
-        p.makeKeyAndOrderFront(nil)
+        if nonActivatingPresentation {
+            p.orderBack(nil)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            p.orderFrontRegardless()
+            p.makeKeyAndOrderFront(nil)
+        }
     }
 
     public func restoreParkedWindowsFront() {
+        if nonActivatingPresentation {
+            parker.releaseAfterPanelHidden(appIsActive: false)
+            return
+        }
         parker.restoreFront()
     }
 

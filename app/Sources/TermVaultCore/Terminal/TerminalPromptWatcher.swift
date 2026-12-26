@@ -45,6 +45,9 @@ public final class TerminalPromptWatcher {
     public var isEnabled: Bool = true
     public var shouldSuppressPolling: () -> Bool = { false }
     public var onPromptDetected: ((GhosttyTerminalInfo, String) -> Void)?
+    public var inspectionProbes: TTYInspectionProbes = .live
+    public var simulatedFrontmostProvider: (@Sendable () -> FrontmostAppSnapshot?)? = nil
+    public var simulatedFocusedGhosttyProvider: (@Sendable () -> FocusedGhosttyTerminal?)? = nil
 
     public init() {}
 
@@ -70,6 +73,67 @@ public final class TerminalPromptWatcher {
     private func tick() {
         guard isEnabled, !inFlight else { return }
         guard !shouldSuppressPolling() else { return }
+
+        let probes = self.inspectionProbes
+        if let simFrontmost = self.simulatedFrontmostProvider {
+            let simFocused = self.simulatedFocusedGhosttyProvider
+            inFlight = true
+            queue.async { [weak self] in
+                guard let snapApp = simFrontmost(),
+                      snapApp.pid > 0,
+                      TTYInspector.isSupportedTerminal(bundleID: snapApp.bundleID, name: snapApp.name) else {
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.inFlight = false
+                        _ = self.gate.evaluate(promptKey: nil)
+                    }
+                    return
+                }
+                let pid = snapApp.pid
+                let bid = snapApp.bundleID
+                let name = snapApp.name
+                let outcome = TTYInspector.scanActivePromptInFrontmostApp(
+                    frontAppPID: pid,
+                    frontAppBundleID: bid,
+                    frontAppName: name,
+                    checkRemotePrompt: true,
+                    probes: probes
+                )
+                let resolvedSnap: DetectedTerminalSnapshot?
+                switch outcome {
+                case let .detected(detected):
+                    resolvedSnap = detected
+                case let .detectedAXNeedsFocusResolution(candidates, matchedLine):
+                    let focused = (bid == GhosttyBridge.bundleIdentifier) ? simFocused?() : nil
+                    resolvedSnap = TTYInspector.resolveDetectedAXRemotePrompt(
+                        candidates: candidates,
+                        matchedLine: matchedLine,
+                        focusedGhostty: focused,
+                        frontAppPID: pid,
+                        frontAppBundleID: bid,
+                        frontAppName: name
+                    )
+                case let .needsFocusedTerminalFallback(candidates):
+                    let focused = (bid == GhosttyBridge.bundleIdentifier) ? simFocused?() : nil
+                    resolvedSnap = TTYInspector.evaluateDirectRemoteFallback(
+                        candidates: candidates,
+                        focusedGhostty: focused,
+                        frontAppPID: pid,
+                        frontAppBundleID: bid,
+                        frontAppName: name
+                    )
+                case .none:
+                    resolvedSnap = nil
+                }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.inFlight = false
+                    self.handleResolvedSnapshot(resolvedSnap, appName: name)
+                }
+            }
+            return
+        }
+
         guard let frontApp = NSWorkspace.shared.frontmostApplication else { return }
         let bid = frontApp.bundleIdentifier ?? ""
         let name = frontApp.localizedName ?? "Terminal"
@@ -84,7 +148,8 @@ public final class TerminalPromptWatcher {
                 frontAppPID: pid,
                 frontAppBundleID: bid,
                 frontAppName: name,
-                checkRemotePrompt: true
+                checkRemotePrompt: true,
+                probes: probes
             )
             Task { @MainActor in
                 guard let self else { return }
@@ -119,18 +184,22 @@ public final class TerminalPromptWatcher {
                 case .none:
                     snap = nil
                 }
-                guard let snap else {
-                    _ = self.gate.evaluate(promptKey: nil)
-                    return
-                }
-                if self.gate.evaluate(promptKey: snap.autoPromptKey), let key = snap.autoPromptKey {
-                    TVLog.info(
-                        "PromptWatcher",
-                        "Detected prompt app=\(name) cmd=\(snap.terminal.foregroundCommand) tty=\(snap.terminal.tty) tmuxPane=\(snap.terminal.tmuxPaneID ?? "none") key=\(key)"
-                    )
-                    self.onPromptDetected?(snap.terminal, key)
-                }
+                self.handleResolvedSnapshot(snap, appName: name)
             }
+        }
+    }
+
+    private func handleResolvedSnapshot(_ snap: DetectedTerminalSnapshot?, appName: String) {
+        guard let snap else {
+            _ = gate.evaluate(promptKey: nil)
+            return
+        }
+        if gate.evaluate(promptKey: snap.autoPromptKey), let key = snap.autoPromptKey {
+            TVLog.info(
+                "PromptWatcher",
+                "Detected prompt app=\(appName) cmd=\(snap.terminal.foregroundCommand) tty=\(snap.terminal.tty) tmuxPane=\(snap.terminal.tmuxPaneID ?? "none") key=\(key)"
+            )
+            onPromptDetected?(snap.terminal, key)
         }
     }
 

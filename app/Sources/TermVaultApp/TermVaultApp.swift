@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let isBackground = CommandLine.arguments.contains("--background")
-        let noActivate = CommandLine.arguments.contains("--no-activate")
+        let noActivate = E2ERuntimeConfig.resolve().noActivate
         if isBackground {
             NSApp.setActivationPolicy(.accessory)
             DispatchQueue.main.async {
@@ -20,19 +20,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     window.close()
                 }
             }
+        } else if noActivate {
+            NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.async {
+                for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
+                    window.level = E2ERuntimeConfig.backgroundWindowLevel
+                    window.orderBack(nil)
+                }
+            }
         } else {
             let showDock = UserDefaults.standard.object(forKey: "tv.showDockIcon") as? Bool ?? true
             NSApp.setActivationPolicy(showDock ? .regular : .accessory)
             DispatchQueue.main.async {
-                if noActivate {
-                    for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
-                        window.orderBack(nil)
-                    }
-                } else {
-                    NSApp.activate(ignoringOtherApps: true)
-                    for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
-                        window.makeKeyAndOrderFront(nil)
-                    }
+                NSApp.activate(ignoringOtherApps: true)
+                for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
+                    window.makeKeyAndOrderFront(nil)
                 }
             }
         }
@@ -114,7 +116,9 @@ struct TermVaultApp: App {
             Button("打开主窗口") {
                 model.restoreMainWindowIfParked()
                 openWindow(id: "main")
-                NSApp.activate(ignoringOtherApps: true)
+                if !model.e2eConfig.noActivate {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
             }
             Divider()
             if model.isUnlocked {

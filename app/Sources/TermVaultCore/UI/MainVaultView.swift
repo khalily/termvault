@@ -143,6 +143,7 @@ public struct MainVaultView: View {
             }
         }
         .frame(minWidth: 880, minHeight: 560)
+        .background(WindowBackgroundOrderer(enabled: model.e2eConfig.noActivate))
         .onAppear {
             model.isMainWindowVisible = true
             model.isMainSheetOpen = isAnySheetOpen

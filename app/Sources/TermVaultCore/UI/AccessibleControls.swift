@@ -142,29 +142,50 @@ public struct AXTextField: NSViewRepresentable {
     public let font: NSFont?
     public let accessibilityIdentifier: String?
     public let accessibilityLabel: String?
+    public let isBordered: Bool
+    public let drawsBackground: Bool
+    public let focusRingType: NSFocusRingType
+    public let focusRequestID: Int
+    public let onSubmit: (() -> Void)?
 
     public init(
         _ title: String,
         text: Binding<String>,
         font: NSFont? = nil,
         accessibilityIdentifier: String? = nil,
-        accessibilityLabel: String? = nil
+        accessibilityLabel: String? = nil,
+        isBordered: Bool = true,
+        drawsBackground: Bool = true,
+        focusRingType: NSFocusRingType = .default,
+        focusRequestID: Int = 0,
+        onSubmit: (() -> Void)? = nil
     ) {
         self.title = title
         self._text = text
         self.font = font
         self.accessibilityIdentifier = accessibilityIdentifier
         self.accessibilityLabel = accessibilityLabel
+        self.isBordered = isBordered
+        self.drawsBackground = drawsBackground
+        self.focusRingType = focusRingType
+        self.focusRequestID = focusRequestID
+        self.onSubmit = onSubmit
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
+        // Defer non-zero initial focus requests so a newly mounted field (e.g. Quick Access after unlock)
+        // still claims first responder during its first `updateNSView`.
+        Coordinator(text: $text, lastFocusRequestID: focusRequestID > 0 ? 0 : focusRequestID, onSubmit: onSubmit)
     }
 
     public func makeNSView(context: Context) -> AXSyncedNSTextField {
         let field = AXSyncedNSTextField(frame: .zero)
         field.placeholderString = title
         field.font = font ?? .systemFont(ofSize: NSFont.systemFontSize)
+        field.isBordered = isBordered
+        field.isBezeled = isBordered
+        field.drawsBackground = drawsBackground
+        field.focusRingType = focusRingType
         field.delegate = context.coordinator
         field.setAccessibilityLabel(accessibilityLabel ?? title)
         if let accessibilityIdentifier {
@@ -179,12 +200,23 @@ public struct AXTextField: NSViewRepresentable {
 
     public func updateNSView(_ nsView: AXSyncedNSTextField, context: Context) {
         context.coordinator.text = $text
+        context.coordinator.onSubmit = onSubmit
         let targetFont = font ?? .systemFont(ofSize: NSFont.systemFontSize)
         if nsView.placeholderString != title {
             nsView.placeholderString = title
         }
         if nsView.font != targetFont {
             nsView.font = targetFont
+        }
+        if nsView.isBordered != isBordered {
+            nsView.isBordered = isBordered
+            nsView.isBezeled = isBordered
+        }
+        if nsView.drawsBackground != drawsBackground {
+            nsView.drawsBackground = drawsBackground
+        }
+        if nsView.focusRingType != focusRingType {
+            nsView.focusRingType = focusRingType
         }
         let targetLabel = accessibilityLabel ?? title
         if nsView.accessibilityLabel() != targetLabel {
@@ -197,18 +229,39 @@ public struct AXTextField: NSViewRepresentable {
            nsView.stringValue != text {
             nsView.setProgrammaticText(text)
         }
+        if context.coordinator.lastFocusRequestID != focusRequestID {
+            context.coordinator.lastFocusRequestID = focusRequestID
+            DispatchQueue.main.async { [weak nsView] in
+                guard let nsView, let window = nsView.window else { return }
+                if window.firstResponder === nsView { return }
+                if let editor = window.firstResponder as? NSTextView, editor.delegate === nsView { return }
+                window.makeFirstResponder(nsView)
+            }
+        }
     }
 
     public final class Coordinator: NSObject, NSTextFieldDelegate {
         var text: Binding<String>
+        var lastFocusRequestID: Int
+        var onSubmit: (() -> Void)?
 
-        init(text: Binding<String>) {
+        init(text: Binding<String>, lastFocusRequestID: Int = 0, onSubmit: (() -> Void)? = nil) {
             self.text = text
+            self.lastFocusRequestID = lastFocusRequestID
+            self.onSubmit = onSubmit
         }
 
         public func controlTextDidChange(_ obj: Notification) {
             guard let field = obj.object as? NSTextField else { return }
             syncText(field.stringValue)
+        }
+
+        public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)), let onSubmit {
+                onSubmit()
+                return true
+            }
+            return false
         }
 
         func syncText(_ newValue: String) {
@@ -428,6 +481,8 @@ public struct AXSearchField: NSViewRepresentable {
             context.coordinator.lastFocusRequestID = focusRequestID
             DispatchQueue.main.async { [weak nsView] in
                 guard let nsView, let window = nsView.window else { return }
+                if window.firstResponder === nsView { return }
+                if let editor = window.firstResponder as? NSTextView, editor.delegate === nsView { return }
                 window.makeFirstResponder(nsView)
             }
         }
@@ -677,6 +732,11 @@ public final class AXSyncedNSTextView: NSTextView {
         super.setAccessibilityFocused(accessibilityFocused)
     }
 
+    override public func accessibilityPerformPress() -> Bool {
+        window?.makeFirstResponder(self)
+        return true
+    }
+
     override public func setAccessibilitySelectedText(_ value: String?) {
         guard !isHandlingAXUpdate else { return }
         isHandlingAXUpdate = true
@@ -836,6 +896,119 @@ public struct AXTextEditor: NSViewRepresentable {
             if text.wrappedValue != newValue {
                 text.wrappedValue = newValue
             }
+        }
+    }
+}
+
+// MARK: - E2E Background Window Orderer
+
+public struct WindowBackgroundOrderer: NSViewRepresentable {
+    public let enabled: Bool
+
+    public init(enabled: Bool) {
+        self.enabled = enabled
+    }
+
+    public func makeNSView(context: Context) -> BackgroundOrderingView {
+        let view = BackgroundOrderingView(frame: .zero)
+        view.isHidden = true
+        view.enabled = enabled
+        return view
+    }
+
+    public func updateNSView(_ nsView: BackgroundOrderingView, context: Context) {
+        nsView.enabled = enabled
+        nsView.orderBackIfNeeded()
+    }
+
+    public final class BackgroundOrderingView: NSView {
+        var enabled: Bool = false
+        private weak var orderedWindow: NSWindow?
+        private var sheetObservers: [NSObjectProtocol] = []
+
+        deinit {
+            removeSheetObservers()
+        }
+
+        private func removeSheetObservers() {
+            for observer in sheetObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            sheetObservers.removeAll()
+        }
+
+        private func installSheetObservers(for window: NSWindow) {
+            removeSheetObservers()
+            let nc = NotificationCenter.default
+            let willBegin = nc.addObserver(
+                forName: NSWindow.willBeginSheetNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self, self.enabled, let window else { return }
+                    self.enforceBackgroundLevel(for: window)
+                }
+            }
+            let didEnd = nc.addObserver(
+                forName: NSWindow.didEndSheetNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                Task { @MainActor in
+                    guard let self, self.enabled, let window else { return }
+                    self.enforceBackgroundLevel(for: window)
+                }
+            }
+            sheetObservers = [willBegin, didEnd]
+        }
+
+        private func enforceBackgroundLevel(for window: NSWindow) {
+            let level = E2ERuntimeConfig.backgroundWindowLevel
+            window.level = level
+            for sheet in window.sheets {
+                sheet.level = level
+                if sheet.isVisible {
+                    sheet.orderBack(nil)
+                }
+            }
+            if window.isVisible {
+                window.orderBack(nil)
+            }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, self.enabled, let window else { return }
+                window.level = level
+                for sheet in window.sheets {
+                    sheet.level = level
+                    if sheet.isVisible {
+                        sheet.orderBack(nil)
+                    }
+                }
+                if window.isVisible {
+                    window.orderBack(nil)
+                }
+            }
+        }
+
+        override public func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                removeSheetObservers()
+                orderedWindow = nil
+                return
+            }
+            orderBackIfNeeded()
+        }
+
+        func orderBackIfNeeded() {
+            guard enabled, let window else {
+                removeSheetObservers()
+                return
+            }
+            guard orderedWindow !== window else { return }
+            orderedWindow = window
+            installSheetObservers(for: window)
+            enforceBackgroundLevel(for: window)
         }
     }
 }

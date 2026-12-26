@@ -825,5 +825,268 @@ class TestAppWindowAutomationHelpers(unittest.TestCase):
             mock_activate2.assert_not_called()
 
 
+class TestSimulatedTerminalHostAndVerify(unittest.TestCase):
+    def test_terminal_screen_buffer_strips_ansi_extracts_osc_title_and_tracks_caret(self) -> None:
+        buf = harness._TerminalScreenBuffer(max_chars=64)
+        buf.feed(b"\x1b]0;remote-kinit\x07\x1b[32mhello\x1b[0m\r\n")
+        buf.feed(b"old text\rPassword for alice@EXAMPLE.COM: ")
+        self.assertEqual(buf.title, "remote-kinit")
+        self.assertIn("Password for alice@EXAMPLE.COM: ", buf.text)
+        self.assertNotIn("\x1b", buf.text)
+        expected_offset = len(buf.text.encode("utf-16-le")) // 2
+        self.assertEqual(buf.cursor_utf16_offset, expected_offset)
+
+        # Split OSC sequence across reads with ST terminator.
+        buf.feed(b"\x1b]2;kinit ")
+        buf.feed(b"host\x1b\\")
+        self.assertEqual(buf.title, "kinit host")
+
+    def test_pty_host_spawn_roundtrip_and_zero_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-ptyhost.", dir="/tmp") as td:
+            run_dir = Path(td) / "tv-e2e.ptytest"
+            run_dir.mkdir(parents=True, mode=0o700)
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_dir": str(run_dir.resolve()),
+                },
+            )
+            manifest = harness.load_manifest(run_dir)
+            sock_path, host_pid = harness._ensure_pty_host(run_dir, manifest)
+            secret = "synthetic-do-not-log-secret-98765"
+            try:
+                self.assertEqual(os.stat(sock_path).st_mode & 0o777, 0o600)
+                front = harness._pty_host_call(sock_path, {"cmd": "frontmost"})
+                self.assertEqual(front["pid"], host_pid)
+                self.assertEqual(front["bundle_id"], "com.mitchellh.ghostty")
+
+                # Error path must never leak secret text.
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    harness._pty_host_call(sock_path, {"cmd": "send_text", "id": "missing", "text": secret})
+                self.assertNotIn(secret, str(err_ctx.exception))
+
+                spawn = harness._pty_host_call(
+                    sock_path,
+                    {
+                        "cmd": "spawn",
+                        "session_key": "direct",
+                        "stop_others": True,
+                        "title": "remote-kinit",
+                        "argv": [
+                            "/bin/sh",
+                            "-c",
+                            "printf 'Password: '; stty -echo; read pw; stty echo; printf '\\nACK:%s\\n' \"$pw\"; while :; do sleep 1; done",
+                        ],
+                    },
+                )
+                sim_id = spawn["id"]
+                sim_tty = spawn["tty"]
+                self.assertTrue(sim_tty.startswith("/dev/ttys"))
+                self.assertEqual(harness._pty_host_call(sock_path, {"cmd": "resolve_terminal_id", "tty": sim_tty})["id"], sim_id)
+                self.assertTrue(harness._pty_host_call(sock_path, {"cmd": "terminal_exists", "id": sim_id})["exists"])
+
+                deadline = harness.time.monotonic() + 3.0
+                while harness.time.monotonic() < deadline:
+                    tail = harness._pty_host_call(sock_path, {"cmd": "ax_tail", "id": sim_id})
+                    if "Password:" in tail.get("text", ""):
+                        break
+                    harness.time.sleep(0.05)
+
+                harness._pty_host_call(sock_path, {"cmd": "send_text", "id": sim_id, "text": secret})
+                harness._pty_host_call(sock_path, {"cmd": "send_key", "id": sim_id, "key": "enter"})
+
+                seen_ack = False
+                deadline = harness.time.monotonic() + 3.0
+                while harness.time.monotonic() < deadline:
+                    tail = harness._pty_host_call(sock_path, {"cmd": "ax_tail", "id": sim_id})
+                    if f"ACK:{secret}" in tail.get("text", ""):
+                        seen_ack = True
+                        break
+                    harness.time.sleep(0.05)
+                self.assertTrue(seen_ack)
+
+                # Multi-session stop_all must clean up all sessions quickly.
+                spawn2 = harness._pty_host_call(
+                    sock_path,
+                    {"cmd": "spawn", "session_key": "bg", "stop_others": False, "argv": ["/bin/sleep", "30"]},
+                )
+                stop_res = harness._pty_host_call(sock_path, {"cmd": "stop_all"})
+                self.assertEqual(stop_res["removed"], 2)
+                self.assertFalse(harness._pty_host_call(sock_path, {"cmd": "terminal_exists", "id": spawn2["id"]})["exists"])
+            finally:
+                harness._stop_pty_host_gracefully(sock_path, host_pid)
+
+            self.assertFalse(sock_path.exists())
+            log_text = (run_dir / "pty-host.log").read_text(encoding="utf-8", errors="replace")
+            self.assertNotIn(secret, log_text)
+
+    def test_process_belongs_to_sandbox_for_pty_host(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-ptybind.") as td:
+            run_dir = Path(td) / "tv-e2e.bind"
+            run_dir.mkdir()
+            uid = os.getuid()
+            sock = f"{run_dir.resolve()}/e2e-terminal.sock"
+            ps_comm = mock.Mock(returncode=0, stdout=f"{uid} /opt/homebrew/bin/python3\n", stderr="")
+            ps_args = mock.Mock(
+                returncode=0,
+                stdout=f"/opt/homebrew/bin/python3 -B /repo/e2e/harness.py pty-host --run-dir {run_dir.resolve()} --socket {sock}\n",
+                stderr="",
+            )
+            with mock.patch.object(harness.subprocess, "run", side_effect=[ps_comm, ps_args]):
+                self.assertTrue(harness._process_belongs_to_sandbox(4242, run_dir, "pty-host"))
+
+            # Negative cases: wrong UID, wrong comm, wrong socket.
+            ps_bad_uid = mock.Mock(returncode=0, stdout=f"{uid + 1} /opt/homebrew/bin/python3\n", stderr="")
+            with mock.patch.object(harness.subprocess, "run", side_effect=[ps_bad_uid]):
+                self.assertFalse(harness._process_belongs_to_sandbox(4242, run_dir, "pty-host"))
+
+            ps_bad_comm = mock.Mock(returncode=0, stdout=f"{uid} /usr/bin/bash\n", stderr="")
+            with mock.patch.object(harness.subprocess, "run", side_effect=[ps_bad_comm]):
+                self.assertFalse(harness._process_belongs_to_sandbox(4242, run_dir, "pty-host"))
+
+            ps_bad_sock = mock.Mock(
+                returncode=0,
+                stdout=f"/opt/homebrew/bin/python3 -B /repo/e2e/harness.py pty-host --run-dir {run_dir.resolve()} --socket /tmp/other.sock\n",
+                stderr="",
+            )
+            with mock.patch.object(harness.subprocess, "run", side_effect=[ps_comm, ps_bad_sock]):
+                self.assertFalse(harness._process_belongs_to_sandbox(4242, run_dir, "pty-host"))
+
+    def test_verify_simulated_backend_checks_reactivate_no_hijack_and_backend_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-versim.") as td:
+            run_dir = Path(td) / "tv-e2e.versim"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            (run_dir / "results").mkdir(parents=True)
+            (run_dir / "data").mkdir(parents=True)
+            (run_dir / "direct_ssh_remote_kinit.ok").write_text("ok", encoding="utf-8")
+            (run_dir / "case_offsets" / "direct_ssh_remote_kinit.json").write_text(
+                json.dumps({"log_offset": 0}),
+                encoding="utf-8",
+            )
+            (run_dir / "termvault.err.log").write_text(
+                "\n".join(
+                    [
+                        "[INFO] [PromptWatcher] Detected prompt app=Ghostty key=direct-ax|/dev/ttys010|1|abc",
+                        "[INFO] [AppModel] E2E_SIMULATED_REACTIVATE pid=7777",
+                        "[INFO] [AppModel] Injected entry=kinit via simulated Ghostty channel tty=/dev/ttys010",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_id": "unit-sim-verify",
+                    "run_dir": str(run_dir.resolve()),
+                    "data_dir": str(run_dir / "data"),
+                    "terminal_backend": "simulated",
+                    "pty_host_pid": 7777,
+                    "app_pid": 8888,
+                },
+            )
+            args = argparse.Namespace(run_dir=str(run_dir), case="direct_ssh_remote_kinit", timeout=0.2)
+            with (
+                mock.patch.object(harness, "_frontmost_bundle_id", return_value="com.stablyai.orca"),
+                mock.patch.object(
+                    harness,
+                    "_inspect_onscreen_windows",
+                    return_value={"min_target_z": 12, "compare_normal_z": 3},
+                ),
+            ):
+                rc = harness.cmd_verify(args)
+            self.assertEqual(rc, 0)
+
+            with (
+                mock.patch.object(harness, "_frontmost_bundle_id", return_value="com.stablyai.orca"),
+                mock.patch.object(
+                    harness,
+                    "_inspect_onscreen_windows",
+                    return_value={"min_target_z": 1, "compare_normal_z": 3},
+                ),
+            ):
+                rc_visual_hijack = harness.cmd_verify(args)
+            self.assertEqual(rc_visual_hijack, 1)
+
+            with mock.patch.object(harness, "_frontmost_bundle_id", return_value=harness.E2E_BUNDLE_ID):
+                rc_hijack = harness.cmd_verify(args)
+            self.assertEqual(rc_hijack, 1)
+
+    def test_verify_simulated_main_window_behind_rejects_missing_compare_z(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-verbehind.") as td:
+            run_dir = Path(td) / "tv-e2e.verbehind"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            (run_dir / "results").mkdir(parents=True)
+            (run_dir / "data").mkdir(parents=True)
+            (run_dir / "kinit.ok").write_text("ok", encoding="utf-8")
+            (run_dir / "case_offsets" / "kinit_hud_hides_background_main_window.json").write_text(
+                json.dumps({"log_offset": 0}),
+                encoding="utf-8",
+            )
+            (run_dir / "termvault.err.log").write_text(
+                "\n".join(
+                    [
+                        "[INFO] [PromptWatcher] Detected prompt app=Ghostty key=tmux|%0|/dev/ttys010|1",
+                        "[INFO] [AppModel] E2E_SIMULATED_REACTIVATE pid=7777",
+                        "[INFO] [AppModel] Injected entry=kinit via tmux pane=%0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_id": "unit-behind-verify",
+                    "run_dir": str(run_dir.resolve()),
+                    "data_dir": str(run_dir / "data"),
+                    "terminal_backend": "simulated",
+                    "pty_host_pid": 7777,
+                    "app_pid": 8888,
+                },
+            )
+            args = argparse.Namespace(run_dir=str(run_dir), case="kinit_hud_hides_background_main_window", timeout=0.2)
+            with (
+                mock.patch.object(harness, "_frontmost_bundle_id", return_value="com.stablyai.orca"),
+                mock.patch.object(harness.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="alice@EXAMPLE.COM\n", stderr="")),
+                mock.patch.object(
+                    harness,
+                    "_inspect_onscreen_windows",
+                    return_value={"target_main_z": 0, "min_target_z": 0, "compare_normal_z": None},
+                ),
+            ):
+                rc = harness.cmd_verify(args)
+            self.assertEqual(rc, 1)
+
+    def test_cleanup_keep_logs_stops_pty_host_and_removes_socket_and_ready(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-cleanpty.") as td:
+            run_dir = Path(td) / "tv-e2e.cleanpty"
+            run_dir.mkdir(parents=True)
+            sock_path = run_dir / "e2e-terminal.sock"
+            ready_path = run_dir / "pty-host.ready"
+            sock_path.write_text("", encoding="utf-8")
+            ready_path.write_text("ready\n", encoding="utf-8")
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_dir": str(run_dir.resolve()),
+                    "pty_host_pid": 99999,
+                    "terminal_sock": str(sock_path),
+                },
+            )
+            args = argparse.Namespace(run_dir=str(run_dir), keep_logs=True)
+            with (
+                mock.patch.object(harness, "_process_belongs_to_sandbox", return_value=True),
+                mock.patch.object(harness, "_stop_pty_host_gracefully") as mock_stop,
+                mock.patch.object(harness.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+            ):
+                rc = harness.cmd_cleanup(args)
+            self.assertEqual(rc, 0)
+            mock_stop.assert_called_once_with(str(sock_path), 99999)
+            self.assertFalse(sock_path.exists())
+            self.assertFalse(ready_path.exists())
+            self.assertIsNone(harness.load_manifest(run_dir)["pty_host_pid"])
+
+
 if __name__ == "__main__":
     unittest.main()

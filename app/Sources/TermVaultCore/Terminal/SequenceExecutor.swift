@@ -54,6 +54,20 @@ public final class SequenceExecutor: Sendable {
         )
     }
 
+    public static func e2eSimulated(client: E2ESimulatedTerminalClient) -> SequenceExecutor {
+        SequenceExecutor(
+            terminalExists: { id in
+                client.terminalExists(id: id)
+            },
+            sendText: { text, id in
+                try client.sendText(text, toTerminalID: id)
+            },
+            sendKey: { key, id in
+                try client.sendKey(key, toTerminalID: id)
+            }
+        )
+    }
+
     public func execute(steps: [InjectionStep], terminalID: String) async throws {
         for step in steps {
             guard await terminalExists(terminalID) else {
