@@ -702,4 +702,373 @@ final class PromptWatcherTests: XCTestCase {
         )
         XCTAssertEqual(emptyRangeSnap?.text, fallbackText)
     }
+
+    // MARK: - Orca Terminal Detection Tests
+
+    private func makeOrcaProcessRows(
+        includeTerminalHost: Bool = true,
+        includeDirectKinit: Bool = true,
+        includeProviderExecKinit: Bool = true,
+        includeTmuxClient: Bool = false,
+        includePlainCommand: String? = nil
+    ) -> [ProcessRow] {
+        var lines: [String] = [
+            "14128     1 ??       S    /Applications/Gh /Applications/Ghostty.app/Contents/MacOS/ghostty",
+            "81610     1 ??       S    /Applications/Or /Applications/Orca.app/Contents/MacOS/Orca",
+            "87146     1 ??       S    /Users/alice/Lib /Users/alice/Library/Application Support/orca/daemon-host/macos/terminal-host-abc/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents --max-semi-space-size=4 daemon-entry.js"
+        ]
+        if includeTerminalHost {
+            lines.append("87211 87146 ??       Ss   /Users/alice/Lib /Users/alice/Library/Application Support/orca/daemon-host/macos/terminal-host-abc/app.noindex/Orca Agents.app/Contents/MacOS/orca-terminal-host --listen /Users/alice/Library/Application Support/orca/daemon/pty-host-v2.sock")
+        }
+        if includeProviderExecKinit {
+            lines.append("64829 87146 ??       Ss   /Applications/Or /Applications/Orca.app/Contents/MacOS/orca-provider-exec --cli-input-fd7 -- agy acp")
+            lines.append("64830 64829 ??       S    /Users/alice/.lo /Users/alice/.local/bin/agy acp")
+            lines.append("64831 64830 ttys002  S+   /usr/bin/kinit /usr/bin/kinit alice@EXAMPLE.COM")
+        }
+        let hostPPID = includeTerminalHost ? 87211 : 1
+        lines.append("1700 \(hostPPID) ttys028  Ss   /usr/bin/login   /usr/bin/login -flpq alice /bin/bash --noprofile --norc -p -c export SHELL=\"$1\"; shift; exec -l -- \"$@\" orca-tcc-login /bin/zsh /bin/zsh -l")
+        lines.append("1702  1700 ttys028  S+   -/bin/zsh        -/bin/zsh -l")
+        lines.append("79010 \(hostPPID) ttys029  Ss   /usr/bin/login   /usr/bin/login -flpq alice /bin/bash --noprofile --norc -p -c export SHELL=\"$1\"; shift; exec -l -- \"$@\" orca-tcc-login /bin/zsh /bin/zsh -l")
+        if includeDirectKinit {
+            lines.append("79020 79010 ttys029  S    -/bin/zsh        -/bin/zsh -l")
+            lines.append("79500 79020 ttys029  S+   /usr/bin/kinit   /usr/bin/kinit alice@EXAMPLE.COM")
+        } else if includeTmuxClient {
+            lines.append("79020 79010 ttys029  S    -/bin/zsh        -/bin/zsh -l")
+            lines.append("79501 79020 ttys029  S+   tmux             tmux attach")
+            lines.append("84435     1 ??       Ss   tmux             tmux")
+            lines.append("85378 84435 ttys023  Ss   /bin/zsh         /bin/zsh")
+            lines.append("86112 85378 ttys023  S+   /usr/bin/kinit   /usr/bin/kinit alice@EXAMPLE.COM")
+        } else if let plainCmd = includePlainCommand {
+            lines.append("79020 79010 ttys029  S    -/bin/zsh        -/bin/zsh -l")
+            lines.append("79502 79020 ttys029  S+   node             \(plainCmd)")
+        } else {
+            lines.append("79020 79010 ttys029  S+   -/bin/zsh        -/bin/zsh -l")
+        }
+        return TTYInspector.parseProcessTable(lines.joined(separator: "\n"))
+    }
+
+    func testIsSupportedTerminalRecognizesOrcaAndRejectsUnrelatedApps() {
+        XCTAssertTrue(TTYInspector.isSupportedTerminal(bundleID: "com.stablyai.orca", name: "Orca"))
+        XCTAssertTrue(TTYInspector.isSupportedTerminal(bundleID: "com.stablyai.orca-dev", name: "Orca Dev"))
+        XCTAssertTrue(TTYInspector.isSupportedTerminal(bundleID: "com.stablyai.orca.nightly", name: "Orca Nightly"))
+        XCTAssertFalse(TTYInspector.isSupportedTerminal(bundleID: "com.softfever3d.orca-slicer", name: "OrcaSlicer"))
+        XCTAssertFalse(TTYInspector.isSupportedTerminal(bundleID: nil, name: "OrcaSlicer"))
+        XCTAssertFalse(TTYInspector.isSupportedTerminal(bundleID: nil, name: "Orca"))
+    }
+
+    func testOrcaDetachedTerminalHostDetectsLocalKinitAndExcludesProviderExecPTYs() {
+        let rows = makeOrcaProcessRows(
+            includeTerminalHost: true,
+            includeDirectKinit: true,
+            includeProviderExecKinit: true
+        )
+        let probes = TTYInspectionProbes(
+            scanProcessTable: { rows },
+            isSecureInputActive: { _ in false },
+            readTTYFlags: { tty in
+                if tty == "/dev/ttys029" || tty == "/dev/ttys002" {
+                    return (isCanon: true, isEcho: false)
+                }
+                return (isCanon: false, isEcho: false)
+            },
+            resolveTmuxActivePane: { _ in nil },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+
+        let outcome = TTYInspector.scanActivePromptInFrontmostApp(
+            frontAppPID: 81610,
+            frontAppBundleID: "com.stablyai.orca",
+            frontAppName: "Orca",
+            checkRemotePrompt: true,
+            probes: probes
+        )
+        guard case let .detected(snap) = outcome else {
+            XCTFail("expected detected Orca kinit prompt, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(snap.terminal.tty, "/dev/ttys029")
+        XCTAssertEqual(snap.terminal.appPID, 81610)
+        XCTAssertEqual(snap.terminal.appBundleID, "com.stablyai.orca")
+        XCTAssertEqual(snap.terminal.promptHint, "kinit")
+        XCTAssertEqual(snap.autoPromptKey, "direct|/dev/ttys029|79500")
+        XCTAssertNil(snap.terminal.tmuxPaneID)
+        XCTAssertFalse(snap.terminal.supportsDirectInjectionChannel)
+        XCTAssertFalse(snap.terminal.willDirectInjectOnPrimaryAction)
+
+        let hudInfo = TTYInspector.inspectFrontmostTerminalForHUD(
+            frontAppPID: 81610,
+            frontAppBundleID: "com.stablyai.orca",
+            frontAppName: "Orca",
+            probes: probes
+        )
+        XCTAssertEqual(hudInfo?.tty, "/dev/ttys029")
+        XCTAssertEqual(hudInfo?.appPID, 81610)
+        XCTAssertEqual(hudInfo?.appBundleID, "com.stablyai.orca")
+        XCTAssertEqual(hudInfo?.promptHint, "kinit")
+        XCTAssertNil(hudInfo?.tmuxPaneID)
+        XCTAssertEqual(hudInfo?.supportsDirectInjectionChannel, false)
+        XCTAssertEqual(hudInfo?.willDirectInjectOnPrimaryAction, false)
+
+        // When ONLY orca-provider-exec ttys002 has kinit, Orca watcher must ignore it.
+        let agentOnlyRows = makeOrcaProcessRows(
+            includeTerminalHost: true,
+            includeDirectKinit: false,
+            includeProviderExecKinit: true
+        )
+        let agentOnlyProbes = TTYInspectionProbes(
+            scanProcessTable: { agentOnlyRows },
+            isSecureInputActive: { _ in false },
+            readTTYFlags: probes.readTTYFlags,
+            resolveTmuxActivePane: { _ in nil },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+        XCTAssertEqual(
+            TTYInspector.scanActivePromptInFrontmostApp(
+                frontAppPID: 81610,
+                frontAppBundleID: "com.stablyai.orca",
+                frontAppName: "Orca",
+                checkRemotePrompt: true,
+                probes: agentOnlyProbes
+            ),
+            .none
+        )
+
+        // When Ghostty is frontmost while Orca ttys029 has kinit, Ghostty scan must return .none.
+        XCTAssertEqual(
+            TTYInspector.scanActivePromptInFrontmostApp(
+                frontAppPID: 14128,
+                frontAppBundleID: GhosttyBridge.bundleIdentifier,
+                frontAppName: "Ghostty",
+                checkRemotePrompt: true,
+                probes: probes
+            ),
+            .none
+        )
+    }
+
+    func testOrcaDetectsTmuxKinitAndEnablesDirectInjection() {
+        let rows = makeOrcaProcessRows(
+            includeTerminalHost: true,
+            includeDirectKinit: false,
+            includeProviderExecKinit: false,
+            includeTmuxClient: true
+        )
+        let probes = TTYInspectionProbes(
+            scanProcessTable: { rows },
+            isSecureInputActive: { _ in false },
+            readTTYFlags: { tty in
+                tty == "/dev/ttys023" ? (isCanon: true, isEcho: false) : (isCanon: false, isEcho: false)
+            },
+            resolveTmuxActivePane: { clientTTY in
+                guard clientTTY == "/dev/ttys029" else { return nil }
+                return TmuxPaneInfo(
+                    paneID: "%8",
+                    paneTTY: "/dev/ttys023",
+                    currentCommand: "kinit",
+                    panePID: 85378,
+                    title: "kinit",
+                    cursorY: 5
+                )
+            },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+
+        let outcome = TTYInspector.scanActivePromptInFrontmostApp(
+            frontAppPID: 81610,
+            frontAppBundleID: "com.stablyai.orca",
+            frontAppName: "Orca",
+            checkRemotePrompt: true,
+            probes: probes
+        )
+        guard case let .detected(snap) = outcome else {
+            XCTFail("expected detected Orca tmux kinit prompt, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(snap.terminal.tmuxPaneID, "%8")
+        XCTAssertEqual(snap.terminal.appPID, 81610)
+        XCTAssertEqual(snap.terminal.appBundleID, "com.stablyai.orca")
+        XCTAssertTrue(snap.terminal.supportsDirectInjectionChannel)
+        XCTAssertTrue(snap.terminal.willDirectInjectOnPrimaryAction)
+    }
+
+    func testOrcaDoesNotFalseTriggerFromBrowserSecureInputOnPlainEchoCommand() {
+        let rows = makeOrcaProcessRows(
+            includeTerminalHost: true,
+            includeDirectKinit: false,
+            includeProviderExecKinit: false,
+            includePlainCommand: "pnpm dev"
+        )
+        final class CallCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let secureInputCalls = CallCounter()
+        let probes = TTYInspectionProbes(
+            scanProcessTable: { rows },
+            isSecureInputActive: { _ in
+                secureInputCalls.increment()
+                return true
+            },
+            readTTYFlags: { _ in (isCanon: true, isEcho: true) },
+            resolveTmuxActivePane: { _ in nil },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+
+        let outcome = TTYInspector.scanActivePromptInFrontmostApp(
+            frontAppPID: 81610,
+            frontAppBundleID: "com.stablyai.orca",
+            frontAppName: "Orca",
+            checkRemotePrompt: true,
+            probes: probes
+        )
+        XCTAssertEqual(outcome, .none)
+        XCTAssertEqual(secureInputCalls.count, 0)
+    }
+
+    func testOrcaTerminalHostRowFilteringAndLoginFallbackAnchor() {
+        let candidateLines = [
+            "100 1 ?? Ss /Users/alice/Lib /Users/alice/Library/Application Support/orca/daemon-host/macos/terminal-host-abc/app.noindex/Orca Agents.app/Contents/MacOS/orca-terminal-host --listen /Users/alice/Library/Application Support/orca/daemon/pty-host-v2.sock",
+            "101 1 ?? Ss orca-terminal-host orca-terminal-host --listen /tmp/pty.sock",
+            "102 1 ?? S  /usr/bin/grep /usr/bin/grep /Users/alice/Library/Application Support/orca/orca-terminal-host",
+            "103 1 ?? S  /bin/sh /bin/sh -c /path/to/orca-terminal-host",
+            "104 1 ?? S  /Users/alice/Lib /Users/alice/Library/Application Support/orca/Orca Agents.app/Contents/MacOS/Orca Agents --max-semi-space-size=4 daemon-entry.js",
+            "105 1 ttys029 Ss orca-terminal-host orca-terminal-host --listen /tmp/pty.sock",
+            "106 1 ?? S  python3 python3 /Users/alice/Library/Application Support/orca/orca-terminal-host",
+            "107 1 ?? S  grep grep foo /Users/alice/Library/Application Support/orca/orca-terminal-host",
+            "108 1 ?? S  /usr/bin/cat /usr/bin/cat docs/orca-terminal-host",
+            "109 1 ?? S  /opt/homebrew/bi /opt/homebrew/bin/python3 docs/orca-terminal-host",
+            "110 1 ?? Ss orca-terminal-ho orca-terminal-host -l /tmp/s --verbose",
+            "111 1 ?? Ss /Users/alice/My  /Users/alice/My - Dir/Orca Agents.app/Contents/MacOS/orca-terminal-host --listen /tmp/s"
+        ]
+        let candidateRows = TTYInspector.parseProcessTable(candidateLines.joined(separator: "\n"))
+        XCTAssertEqual(candidateRows.count, 12)
+        XCTAssertTrue(TTYInspector.isOrcaTerminalHostRow(candidateRows[0]))
+        XCTAssertTrue(TTYInspector.isOrcaTerminalHostRow(candidateRows[1]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[2]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[3]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[4]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[5]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[6]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[7]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[8]))
+        XCTAssertFalse(TTYInspector.isOrcaTerminalHostRow(candidateRows[9]))
+        XCTAssertTrue(TTYInspector.isOrcaTerminalHostRow(candidateRows[10]))
+        XCTAssertTrue(TTYInspector.isOrcaTerminalHostRow(candidateRows[11]))
+
+        let loginLines = [
+            "200 1 ttys029 Ss /usr/bin/login /usr/bin/login -flpq alice /bin/bash --noprofile --norc -p -c export SHELL=\"$1\"; shift; exec -l -- \"$@\" orca-tcc-login /bin/zsh /bin/zsh -l",
+            "201 1 ?? Ss /usr/bin/login /usr/bin/login -flpq alice orca-tcc-login /bin/zsh",
+            "202 1 ttys029 Ss /usr/bin/login /usr/bin/login -flp alice /bin/bash -c exec -l /bin/zsh"
+        ]
+        let loginRows = TTYInspector.parseProcessTable(loginLines.joined(separator: "\n"))
+        XCTAssertTrue(TTYInspector.isOrcaLoginSessionRow(loginRows[0]))
+        XCTAssertFalse(TTYInspector.isOrcaLoginSessionRow(loginRows[1]))
+        XCTAssertFalse(TTYInspector.isOrcaLoginSessionRow(loginRows[2]))
+
+        let fallbackRows = makeOrcaProcessRows(
+            includeTerminalHost: false,
+            includeDirectKinit: true,
+            includeProviderExecKinit: true
+        )
+        let probes = TTYInspectionProbes(
+            scanProcessTable: { fallbackRows },
+            isSecureInputActive: { _ in false },
+            readTTYFlags: { tty in tty == "/dev/ttys029" || tty == "/dev/ttys002" ? (isCanon: true, isEcho: false) : (isCanon: false, isEcho: false) },
+            resolveTmuxActivePane: { _ in nil },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+
+        let outcome = TTYInspector.scanActivePromptInFrontmostApp(
+            frontAppPID: 81610,
+            frontAppBundleID: "com.stablyai.orca",
+            frontAppName: "Orca",
+            checkRemotePrompt: true,
+            probes: probes
+        )
+        guard case let .detected(snap) = outcome else {
+            XCTFail("expected login fallback anchor to detect Orca kinit, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(snap.terminal.tty, "/dev/ttys029")
+        XCTAssertEqual(snap.terminal.appPID, 81610)
+    }
+
+    func testOrcaTerminalRootPIDsIsolatesProdAndDevChannels() {
+        let prodOnlyLines = [
+            "81610 1 ?? S /Applications/Or /Applications/Orca.app/Contents/MacOS/Orca",
+            "87211 1 ?? Ss /Users/alice/Lib /Users/alice/Library/Application Support/orca/daemon-host/macos/terminal-host-abc/app.noindex/Orca Agents.app/Contents/MacOS/orca-terminal-host --listen /Users/alice/Library/Application Support/orca/daemon/pty-host-v2.sock",
+            "79010 87211 ttys029 Ss /usr/bin/login /usr/bin/login -flpq alice orca-tcc-login /bin/zsh"
+        ]
+        let prodOnlyRows = TTYInspector.parseProcessTable(prodOnlyLines.joined(separator: "\n"))
+        XCTAssertEqual(
+            TTYInspector.terminalRootPIDs(frontAppPID: 81610, frontAppBundleID: "com.stablyai.orca", rows: prodOnlyRows),
+            Set([81610, 87211])
+        )
+        // orca-dev must NOT adopt prod host or fall back to prod login rows when a host row exists.
+        XCTAssertEqual(
+            TTYInspector.terminalRootPIDs(frontAppPID: 91000, frontAppBundleID: "com.stablyai.orca-dev", rows: prodOnlyRows),
+            Set([91000])
+        )
+
+        let devOnlyLines = [
+            "91000 1 ?? S /Applications/Or /Applications/Orca Dev.app/Contents/MacOS/Orca Dev",
+            "97211 1 ?? Ss /Users/alice/Lib /Users/alice/Library/Application Support/orca-dev/daemon-host/macos/terminal-host-def/app.noindex/Orca Agents.app/Contents/MacOS/orca-terminal-host --listen /Users/alice/Library/Application Support/orca-dev/daemon/pty-host-v2.sock"
+        ]
+        let devOnlyRows = TTYInspector.parseProcessTable(devOnlyLines.joined(separator: "\n"))
+        XCTAssertEqual(
+            TTYInspector.terminalRootPIDs(frontAppPID: 81610, frontAppBundleID: "com.stablyai.orca", rows: devOnlyRows),
+            Set([81610])
+        )
+
+        let bothRows = prodOnlyRows + devOnlyRows
+        XCTAssertEqual(
+            TTYInspector.terminalRootPIDs(frontAppPID: 81610, frontAppBundleID: "com.stablyai.orca", rows: bothRows),
+            Set([81610, 87211])
+        )
+        XCTAssertEqual(
+            TTYInspector.terminalRootPIDs(frontAppPID: 91000, frontAppBundleID: "com.stablyai.orca-dev", rows: bothRows),
+            Set([91000, 97211])
+        )
+    }
+
+    func testOrcaPIDWraparoundPrefersLeafEvenAcrossNonForegroundIntermediate() {
+        let lines = [
+            "81610 1 ?? S /Applications/Or /Applications/Orca.app/Contents/MacOS/Orca",
+            "87211 1 ?? Ss orca-terminal-host orca-terminal-host --listen /tmp/pty.sock",
+            "99499 87211 ttys029 Ss /usr/bin/login /usr/bin/login -flpq alice orca-tcc-login /bin/zsh",
+            "99500 99499 ttys029 S+ -/bin/zsh -/bin/zsh -l",
+            "99501 99500 ttys029 S  /bin/sh /bin/sh -c kinit",
+            "1705  99501 ttys029 S+ /usr/bin/kinit /usr/bin/kinit alice@EXAMPLE.COM"
+        ]
+        let rows = TTYInspector.parseProcessTable(lines.joined(separator: "\n"))
+        let probes = TTYInspectionProbes(
+            scanProcessTable: { rows },
+            isSecureInputActive: { _ in false },
+            readTTYFlags: { tty in tty == "/dev/ttys029" ? (isCanon: true, isEcho: false) : nil },
+            resolveTmuxActivePane: { _ in nil },
+            captureTmuxActivePromptLine: { _ in nil },
+            readAXFocusedTerminalTail: { _ in nil }
+        )
+
+        let outcome = TTYInspector.scanActivePromptInFrontmostApp(
+            frontAppPID: 81610,
+            frontAppBundleID: "com.stablyai.orca",
+            frontAppName: "Orca",
+            checkRemotePrompt: true,
+            probes: probes
+        )
+        guard case let .detected(snap) = outcome else {
+            XCTFail("expected wrapped-PID kinit leaf to be detected, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(snap.terminal.pid, 1705)
+        XCTAssertEqual(snap.autoPromptKey, "direct|/dev/ttys029|1705")
+    }
 }

@@ -85,47 +85,97 @@ public struct QuickAccessView: View {
         }
     }
 
-    @ViewBuilder
-    private var safetyBanner: some View {
-        if let term = model.lastCapturedTerminal {
-            switch term.safety {
-            case let .safePasswordPrompt(title):
-                bannerRow(
-                    icon: "lock.shield.fill",
-                    color: .green,
-                    title: "Ghostty · \(title)",
-                    subtitle: "检测到无回显密码框 — 按 ↩ 安全直写注入"
-                )
-            case let .remoteRawSession(title, cmd):
-                bannerRow(
-                    icon: "network",
-                    color: .orange,
-                    title: "Ghostty · \(title) \(cmd.isEmpty ? "" : "(\(cmd))")",
-                    subtitle: "远端会话 Raw 模式 — 请确认光标位于密码框，↩ 直接注入 · ⌘C 隐匿复制"
-                )
-            case let .plainEchoBlocked(title, cmd):
-                bannerRow(
-                    icon: "hand.raised.fill",
-                    color: .red,
-                    title: "已拦截自动输入 · Ghostty \(title) (\(cmd))",
-                    subtitle: "当前处于普通命令行明文回显模式，按 ↩ 仅隐匿复制到剪贴板"
-                )
-            case let .unknown(reason):
-                bannerRow(
-                    icon: "questionmark.circle.fill",
-                    color: .secondary,
-                    title: "终端状态未知 (\(reason))",
-                    subtitle: "安全起见，按 ↩ 将隐匿复制到剪贴板"
-                )
+    public struct BannerContent: Equatable, Sendable {
+        public let icon: String
+        public let title: String
+        public let subtitle: String
+    }
+
+    private static func appDisplayName(for term: GhosttyTerminalInfo) -> String {
+        if term.appBundleID == GhosttyBridge.bundleIdentifier {
+            return "Ghostty"
+        }
+        if TTYInspector.isOrcaBundleID(term.appBundleID) {
+            if let first = term.name.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces),
+               first.lowercased().hasPrefix("orca") {
+                return first
             }
-        } else {
-            bannerRow(
+            return "Orca"
+        }
+        if term.name.contains(" · "),
+           let first = term.name.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces),
+           !first.isEmpty,
+           first.lowercased() != "tmux" {
+            return first
+        }
+        return "终端"
+    }
+
+    private static func formattedBannerTitle(appName: String, terminalTitle: String) -> String {
+        if terminalTitle == appName || terminalTitle.hasPrefix("\(appName) · ") {
+            return terminalTitle
+        }
+        return "\(appName) · \(terminalTitle)"
+    }
+
+    public static func bannerContent(for term: GhosttyTerminalInfo?) -> BannerContent {
+        guard let term else {
+            return BannerContent(
                 icon: "macwindow",
-                color: .secondary,
                 title: "未捕获到 Ghostty 前台窗口",
                 subtitle: "按 ↩ 将隐匿复制到剪贴板（30s 自动清空）"
             )
         }
+        let appName = appDisplayName(for: term)
+        let canDirectInject = term.supportsDirectInjectionChannel
+        switch term.safety {
+        case let .safePasswordPrompt(title):
+            let subtitle = canDirectInject
+                ? "检测到无回显密码框 — 按 ↩ 安全直写注入"
+                : "检测到无回显密码框 — 按 ↩ 隐匿复制并切回 \(appName) ⌘V"
+            return BannerContent(
+                icon: "lock.shield.fill",
+                title: formattedBannerTitle(appName: appName, terminalTitle: title),
+                subtitle: subtitle
+            )
+        case let .remoteRawSession(title, cmd):
+            let suffix = cmd.isEmpty ? "" : " (\(cmd))"
+            let subtitle = canDirectInject
+                ? "远端会话 Raw 模式 — 请确认光标位于密码框，↩ 直接注入 · ⌘C 隐匿复制"
+                : "远端会话 Raw 模式 — 请确认光标位于密码框，按 ↩ 隐匿复制并切回 \(appName) ⌘V"
+            return BannerContent(
+                icon: "network",
+                title: formattedBannerTitle(appName: appName, terminalTitle: title) + suffix,
+                subtitle: subtitle
+            )
+        case let .plainEchoBlocked(title, cmd):
+            return BannerContent(
+                icon: "hand.raised.fill",
+                title: "已拦截自动输入 · \(formattedBannerTitle(appName: appName, terminalTitle: title)) (\(cmd))",
+                subtitle: "当前处于普通命令行明文回显模式，按 ↩ 仅隐匿复制到剪贴板"
+            )
+        case let .unknown(reason):
+            return BannerContent(
+                icon: "questionmark.circle.fill",
+                title: "终端状态未知 (\(reason))",
+                subtitle: "安全起见，按 ↩ 将隐匿复制到剪贴板"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var safetyBanner: some View {
+        let content = Self.bannerContent(for: model.lastCapturedTerminal)
+        let color: Color = {
+            guard let term = model.lastCapturedTerminal else { return .secondary }
+            switch term.safety {
+            case .safePasswordPrompt: return .green
+            case .remoteRawSession: return .orange
+            case .plainEchoBlocked: return .red
+            case .unknown: return .secondary
+            }
+        }()
+        bannerRow(icon: content.icon, color: color, title: content.title, subtitle: content.subtitle)
     }
 
     private func bannerRow(icon: String, color: Color, title: String, subtitle: String) -> some View {
@@ -282,7 +332,7 @@ public struct QuickAccessView: View {
 
     private var footerShortcuts: some View {
         HStack(spacing: 14) {
-            shortcutBadge("↩", model.lastCapturedTerminal?.safety.allowsDirectInjection == true ? "安全注入" : "隐匿复制")
+            shortcutBadge("↩", model.lastCapturedTerminal?.willDirectInjectOnPrimaryAction == true ? "安全注入" : "隐匿复制")
             shortcutBadge("⌘C", "复制密码")
             shortcutBadge("⌥⌘C", "复制 OTP")
             shortcutBadge("⌘T", "仅注入 OTP")

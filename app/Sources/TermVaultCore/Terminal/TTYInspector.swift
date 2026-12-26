@@ -88,7 +88,8 @@ public enum TTYInspector {
         "dev.warp.Warp-Stable",
         "com.github.wez.wezterm",
         "org.alacritty",
-        "net.kovidgoyal.kitty"
+        "net.kovidgoyal.kitty",
+        "com.stablyai.orca"
     ]
 
     private static let localShellNames: Set<String> = [
@@ -171,9 +172,16 @@ public enum TTYInspector {
         return runCommand(tmux, args, environment: env)
     }
 
+    public static func isOrcaBundleID(_ bundleID: String?) -> Bool {
+        guard let bid = bundleID?.lowercased(), !bid.isEmpty else { return false }
+        return bid == "com.stablyai.orca"
+            || bid.hasPrefix("com.stablyai.orca.")
+            || bid.hasPrefix("com.stablyai.orca-")
+    }
+
     public static func isSupportedTerminal(bundleID: String?, name: String?) -> Bool {
         if let bid = bundleID {
-            if supportedTerminalBundleIDs.contains(bid) {
+            if supportedTerminalBundleIDs.contains(bid) || isOrcaBundleID(bid) {
                 return true
             }
             let low = bid.lowercased()
@@ -187,6 +195,85 @@ public enum TTYInspector {
             }
         }
         return false
+    }
+
+    private static func extractExecutablePath(from args: String) -> String {
+        let chars = Array(args)
+        var idx = 0
+        while idx + 2 < chars.count {
+            if chars[idx] == " ", chars[idx + 1] == "-", !chars[idx + 2].isWhitespace {
+                return String(chars[..<idx]).trimmingCharacters(in: .whitespaces)
+            }
+            idx += 1
+        }
+        return args
+    }
+
+    public static func isOrcaTerminalHostRow(_ row: ProcessRow) -> Bool {
+        guard row.tty == "??" else { return false }
+        let trimmed = row.args.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let execPart = extractExecutablePath(from: trimmed)
+        if execPart == "orca-terminal-host" {
+            return row.comm.isEmpty || "orca-terminal-host".hasPrefix(row.comm)
+        }
+        guard execPart.hasPrefix("/"), execPart.hasSuffix("/orca-terminal-host") else {
+            return false
+        }
+        if execPart.contains(" ") {
+            let toolBinPrefixes = ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/local/bin/", "/opt/homebrew/bin/"]
+            if toolBinPrefixes.contains(where: { execPart.hasPrefix($0) }) {
+                return false
+            }
+            guard execPart.hasSuffix("/Contents/MacOS/orca-terminal-host") else {
+                return false
+            }
+            if execPart.contains(" /") {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func isOrcaLoginSessionRow(_ row: ProcessRow) -> Bool {
+        row.tty.hasPrefix("ttys")
+            && (row.comm == "/usr/bin/login" || row.comm == "login")
+            && row.args.contains(" orca-tcc-login ")
+    }
+
+    private static func orcaHostMatchesChannel(_ hostRow: ProcessRow, bundleID: String) -> Bool {
+        let bundleIsDev = bundleID.lowercased().contains("dev")
+        let lowArgs = hostRow.args.lowercased()
+        let argsHasDev = lowArgs.contains("/orca-dev/") || lowArgs.contains("orca-dev.app")
+        let argsHasProd = lowArgs.contains("/orca/") || lowArgs.contains("/orca.app/")
+        if bundleIsDev {
+            return argsHasDev || !argsHasProd
+        }
+        return !argsHasDev
+    }
+
+    public static func terminalRootPIDs(
+        frontAppPID: pid_t,
+        frontAppBundleID: String,
+        rows: [ProcessRow]
+    ) -> Set<Int32> {
+        var roots = Set<Int32>()
+        if frontAppPID > 0 {
+            roots.insert(frontAppPID)
+        }
+        if isOrcaBundleID(frontAppBundleID) {
+            let allHostRows = rows.filter(isOrcaTerminalHostRow)
+            if !allHostRows.isEmpty {
+                for host in allHostRows where orcaHostMatchesChannel(host, bundleID: frontAppBundleID) {
+                    roots.insert(host.pid)
+                }
+            } else {
+                for loginRow in rows where isOrcaLoginSessionRow(loginRow) {
+                    roots.insert(loginRow.pid)
+                }
+            }
+        }
+        return roots
     }
 
     /// Returns true if command is a local interactive shell (e.g. zsh ZLE uses ICANON=0, ECHO=0!).
@@ -249,14 +336,23 @@ public enum TTYInspector {
     }
 
     public static func isDescendant(pid: Int32, of ancestorPID: Int32, rows: [ProcessRow]) -> Bool {
+        isDescendant(pid: pid, ofAny: [ancestorPID], rows: rows)
+    }
+
+    public static func isDescendant(pid: Int32, ofAny ancestorPIDs: Set<Int32>, rows: [ProcessRow]) -> Bool {
+        guard !ancestorPIDs.isEmpty else { return false }
         var parentMap: [Int32: Int32] = [:]
         parentMap.reserveCapacity(rows.count)
         for r in rows {
             parentMap[r.pid] = r.ppid
         }
+        return isDescendant(pid: pid, ofAny: ancestorPIDs, parentMap: parentMap)
+    }
+
+    private static func isDescendant(pid: Int32, ofAny ancestorPIDs: Set<Int32>, parentMap: [Int32: Int32]) -> Bool {
         var cur = pid
         for _ in 0..<24 {
-            if cur == ancestorPID { return true }
+            if ancestorPIDs.contains(cur) { return true }
             guard let next = parentMap[cur], next > 1, next != cur else { return false }
             cur = next
         }
@@ -516,8 +612,9 @@ public enum TTYInspector {
         probes: TTYInspectionProbes = .live
     ) -> PromptScanOutcome {
         let rows = probes.scanProcessTable()
-        let secureForApp = probes.isSecureInputActive(frontAppPID)
-        let fgByTTY = foregroundProcessesByTTY(under: frontAppPID, rows: rows)
+        let secureForApp = !isOrcaBundleID(frontAppBundleID) && probes.isSecureInputActive(frontAppPID)
+        let roots = terminalRootPIDs(frontAppPID: frontAppPID, frontAppBundleID: frontAppBundleID, rows: rows)
+        let fgByTTY = foregroundProcessesByTTY(underAny: roots, rows: rows)
 
         var directRemoteCandidates: [ProcessRow] = []
 
@@ -713,17 +810,39 @@ public enum TTYInspector {
         )
     }
 
-    private static func foregroundProcessesByTTY(under ancestorPID: pid_t, rows: [ProcessRow]) -> [String: ProcessRow] {
-        var fgByTTY: [String: ProcessRow] = [:]
+    private static func foregroundProcessesByTTY(underAny ancestorPIDs: Set<Int32>, rows: [ProcessRow]) -> [String: ProcessRow] {
+        guard !ancestorPIDs.isEmpty else { return [:] }
+        var parentMap: [Int32: Int32] = [:]
+        parentMap.reserveCapacity(rows.count)
+        for r in rows {
+            parentMap[r.pid] = r.ppid
+        }
+        var candidatesByTTY: [String: [ProcessRow]] = [:]
         for row in rows where row.isForegroundOnTTY {
-            if isDescendant(pid: row.pid, of: ancestorPID, rows: rows) {
-                if let existing = fgByTTY[row.tty] {
-                    if row.pid > existing.pid {
-                        fgByTTY[row.tty] = row
+            if isDescendant(pid: row.pid, ofAny: ancestorPIDs, parentMap: parentMap) {
+                candidatesByTTY[row.tty, default: []].append(row)
+            }
+        }
+        var fgByTTY: [String: ProcessRow] = [:]
+        fgByTTY.reserveCapacity(candidatesByTTY.count)
+        for (tty, candidates) in candidatesByTTY {
+            let candidatePIDs = Set(candidates.map(\.pid))
+            var ancestorPIDsOnTTY = Set<Int32>()
+            for candidate in candidates {
+                var cur = parentMap[candidate.pid]
+                var visited = Set<Int32>([candidate.pid])
+                for _ in 0..<24 {
+                    guard let next = cur, next > 1, visited.insert(next).inserted else { break }
+                    if candidatePIDs.contains(next) {
+                        ancestorPIDsOnTTY.insert(next)
                     }
-                } else {
-                    fgByTTY[row.tty] = row
+                    cur = parentMap[next]
                 }
+            }
+            let leaves = candidates.filter { !ancestorPIDsOnTTY.contains($0.pid) }
+            let pool = leaves.isEmpty ? candidates : leaves
+            if let chosen = pool.max(by: { $0.pid < $1.pid }) {
+                fgByTTY[tty] = chosen
             }
         }
         return fgByTTY
@@ -856,7 +975,8 @@ public enum TTYInspector {
         }
 
         let rows = probes.scanProcessTable()
-        let fgByTTY = foregroundProcessesByTTY(under: frontAppPID, rows: rows)
+        let roots = terminalRootPIDs(frontAppPID: frontAppPID, frontAppBundleID: frontAppBundleID, rows: rows)
+        let fgByTTY = foregroundProcessesByTTY(underAny: roots, rows: rows)
         let orderedRows = fgByTTY.values.sorted { lhs, rhs in
             let lhsFocused = focusedGhostty?.tty == lhs.ttyPath
             let rhsFocused = focusedGhostty?.tty == rhs.ttyPath
@@ -971,5 +1091,18 @@ public enum TTYInspector {
             secureInputActiveForGhostty: secureInputActiveForGhostty,
             readTTYFlags: { readTTYFlags(ttyPath: $0) }
         )
+    }
+}
+
+public extension GhosttyTerminalInfo {
+    var supportsDirectInjectionChannel: Bool {
+        if let paneID = tmuxPaneID, !paneID.isEmpty {
+            return true
+        }
+        return appBundleID == GhosttyBridge.bundleIdentifier && !tty.isEmpty
+    }
+
+    var willDirectInjectOnPrimaryAction: Bool {
+        safety.allowsDirectInjection && supportsDirectInjectionChannel
     }
 }

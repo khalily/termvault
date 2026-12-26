@@ -36,6 +36,7 @@
 - 修复 `tmux` 远程会话密码提示探测仅检查末尾 3 行导致命令退出后状态不重置、以及远端状态栏遮挡提示识别的问题（改为基于 `#{cursor_y}` 精准截取光标行及上一折行）。
 - 新增 AppKit AX 同步表单/搜索/下拉选择器/编辑器控件（`AccessibleControls.swift`）及浮窗 `NSPanel` 标题与无障碍角色元数据（`Quick Access` / `SSH 签名授权请求`），提升后台无障碍写入稳定性（注：macOS `ToolbarItemGroup` 仍按 `plus` 图标呈现「添加」，现已补充自定义无障碍操作与快捷键）。
 - 修复从后台打开的 Quick Access 面板执行隐匿复制/复制公钥或关闭 SSH 签名授权面板后未交还前台激活权、导致 `BackgroundWindowParker` 停泊的主窗口未在后台自动归位的问题。
+- 修复 Orca 内置终端（`com.stablyai.orca`）中运行 `kinit` 等密码命令时不自动弹窗的问题（补齐 Orca Bundle ID 识别与独立守护进程 `orca-terminal-host` 进程树回溯，排除 `orca-provider-exec` AI 会话 PTY 与浏览器 Secure Event Input 误触，并修正 Quick Access 面板的应用名与直写/隐匿复制提示）。
 
 ### 变更
 
