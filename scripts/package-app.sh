@@ -5,8 +5,29 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT_DIR/app"
 CORE_BIN="$ROOT_DIR/core/bin/vaultcore"
 TV_BIN="$ROOT_DIR/core/bin/tv"
+ICON_SRC="$APP_DIR/Resources/AppIcon.icns"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/TermVault.app"
+TARGET_ARCH="${TERMVAULT_ARCH:-$(uname -m)}"
+
+case "$TARGET_ARCH" in
+  arm64|x86_64) ;;
+  *)
+    echo "[package-app] 错误: 不支持的 TERMVAULT_ARCH='$TARGET_ARCH'（仅支持 arm64 或 x86_64）" >&2
+    exit 2
+    ;;
+esac
+
+assert_arch() {
+  local bin_path="$1"
+  local expected_arch="$2"
+  local actual_archs
+  actual_archs="$(lipo -archs "$bin_path")"
+  if [ "$actual_archs" != "$expected_arch" ]; then
+    echo "[package-app] 错误: 架构不匹配: $bin_path 期望 '${expected_arch}'，实际 '${actual_archs}'" >&2
+    exit 1
+  fi
+}
 
 detect_signing_identity() {
   local identities
@@ -21,26 +42,38 @@ if [ ! -x "$CORE_BIN" ] || [ ! -x "$TV_BIN" ]; then
   exit 1
 fi
 
-echo "[package-app] 构建 SwiftUI Release 可执行文件..."
+if [ ! -f "$ICON_SRC" ]; then
+  echo "[package-app] 未找到应用图标: $ICON_SRC" >&2
+  exit 1
+fi
+
+SWIFT_SCRATCH="$APP_DIR/.build/${TARGET_ARCH}"
+echo "[package-app] 构建 SwiftUI Release 可执行文件 (arch=${TARGET_ARCH})..."
 cd "$APP_DIR"
-swift build -c release
-SWIFT_BIN="$(swift build -c release --show-bin-path)/TermVault"
+swift build -c release --arch "$TARGET_ARCH" --scratch-path "$SWIFT_SCRATCH"
+SWIFT_BIN="$(swift build -c release --arch "$TARGET_ARCH" --scratch-path "$SWIFT_SCRATCH" --show-bin-path)/TermVault"
 
 if [ ! -x "$SWIFT_BIN" ]; then
   echo "[package-app] 未找到 Swift 构建产物: $SWIFT_BIN" >&2
   exit 1
 fi
 
-echo "[package-app] 组装 App Bundle: $APP_BUNDLE"
+echo "[package-app] 组装 App Bundle: $APP_BUNDLE (arch=${TARGET_ARCH})"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDLE/Contents/Resources"
 
 cp "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/TermVault"
 cp "$CORE_BIN" "$APP_BUNDLE/Contents/Helpers/vaultcore"
 cp "$ROOT_DIR/app/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+cp "$ICON_SRC" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/TermVault" "$APP_BUNDLE/Contents/Helpers/vaultcore"
 cp "$TV_BIN" "$BUILD_DIR/tv"
 chmod 755 "$BUILD_DIR/tv"
+
+echo "[package-app] 校验目标架构 (${TARGET_ARCH})..."
+assert_arch "$APP_BUNDLE/Contents/MacOS/TermVault" "$TARGET_ARCH"
+assert_arch "$APP_BUNDLE/Contents/Helpers/vaultcore" "$TARGET_ARCH"
+assert_arch "$BUILD_DIR/tv" "$TARGET_ARCH"
 
 if [ -n "${TERMVAULT_BUNDLE_ID:-}" ]; then
   echo "[package-app] 覆盖 CFBundleIdentifier: $TERMVAULT_BUNDLE_ID"
@@ -77,4 +110,4 @@ fi
 
 echo "[package-app] 校验签名完整性..."
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-echo "[package-app] 完成: $APP_BUNDLE"
+echo "[package-app] 完成: $APP_BUNDLE (arch=${TARGET_ARCH})"

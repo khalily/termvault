@@ -3,6 +3,14 @@ ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 CORE_DIR := $(ROOT_DIR)/core
 APP_DIR := $(ROOT_DIR)/app
 BUILD_DIR := $(ROOT_DIR)/build
+TERMVAULT_ARCH ?= $(shell uname -m)
+ifeq ($(TERMVAULT_ARCH),arm64)
+GOARCH := arm64
+else ifeq ($(TERMVAULT_ARCH),x86_64)
+GOARCH := amd64
+else
+$(error 不支持的 TERMVAULT_ARCH: $(TERMVAULT_ARCH)（仅支持 arm64 或 x86_64）)
+endif
 
 .PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-unit test-e2e-headless e2e-l2-headless e2e-l2-bg-hud e2e-l2-bg-auto e2e-l3-live e2e-l3-check e2e-preflight e2e-select-suite e2e-prepare e2e-cleanup e2e-orca-check e2e-orca-auto e2e-orca-hud e2e-orca-dryrun diag-runtime fmt lint check setup-hooks install clean
 
@@ -12,8 +20,8 @@ build: build-core build-app
 
 build-core:
 	@mkdir -p "$(BUILD_DIR)" "$(CORE_DIR)/bin"
-	cd "$(CORE_DIR)" && go build -o "$(CORE_DIR)/bin/vaultcore" ./cmd/vaultcore
-	cd "$(CORE_DIR)" && go build -o "$(CORE_DIR)/bin/tv" ./cmd/tv
+	cd "$(CORE_DIR)" && CGO_ENABLED=0 GOOS=darwin GOARCH="$(GOARCH)" go build -o "$(CORE_DIR)/bin/vaultcore" ./cmd/vaultcore
+	cd "$(CORE_DIR)" && CGO_ENABLED=0 GOOS=darwin GOARCH="$(GOARCH)" go build -o "$(CORE_DIR)/bin/tv" ./cmd/tv
 	cp "$(CORE_DIR)/bin/tv" "$(BUILD_DIR)/tv"
 
 build-e2e-fixture:
@@ -21,7 +29,7 @@ build-e2e-fixture:
 	cd "$(CORE_DIR)" && go build -o "$(CORE_DIR)/bin/tv-e2e-fixture" ./cmd/tv-e2e-fixture
 
 build-app: build-core
-	bash "$(ROOT_DIR)/scripts/package-app.sh"
+	TERMVAULT_ARCH="$(TERMVAULT_ARCH)" bash "$(ROOT_DIR)/scripts/package-app.sh"
 
 fmt:
 	gofmt -w "$(CORE_DIR)"

@@ -10,10 +10,11 @@
 2. **同步版本号**：
    - 更新 `app/Resources/Info.plist` 中的 `CFBundleShortVersionString`（SemVer，例如 `0.2.0`）与递增 `CFBundleVersion`（例如 `2`）。
    - 在 [`CHANGELOG.md`](../CHANGELOG.md) 中将 `[Unreleased]` 下的条目归档到 `## [0.2.0] - YYYY-MM-DD`，并更新底部比较链接。
-3. **运行完整本地门禁与 CI 等价构建**：
+3. **运行完整本地门禁与 CI 等价双架构构建**：
    ```bash
    make check
-   TERMVAULT_SIGN_IDENTITY=- make build
+   TERMVAULT_SIGN_IDENTITY=- TERMVAULT_ARCH=arm64 make build
+   TERMVAULT_SIGN_IDENTITY=- TERMVAULT_ARCH=x86_64 make build
    ```
 4. **通过 PR 合并到 `main`**，等待 CI 状态检查全部通过。
 
@@ -31,8 +32,14 @@ git push origin v0.2.0
 推送后 [`.github/workflows/release.yml`](../.github/workflows/release.yml) 会自动在 `macos-15` runner 上：
 
 1. 校验 Tag 版本号与 `app/Resources/Info.plist` 一致；
-2. 运行 `make check` 与 `TERMVAULT_SIGN_IDENTITY=- make build`；
-3. 生成并上传 `TermVault-v0.2.0-macos-arm64.zip`、`tv-v0.2.0-macos-arm64.tar.gz` 与 `SHA256SUMS.txt` 至 GitHub Release。
+2. 运行 `make check`；
+3. 分别执行 `TERMVAULT_SIGN_IDENTITY=- TERMVAULT_ARCH=arm64 make build` 与 `TERMVAULT_SIGN_IDENTITY=- TERMVAULT_ARCH=x86_64 make build`（均含 `lipo -archs` 架构断言与 `codesign --verify --deep --strict`）；
+4. 生成并上传 4 个架构包与统一校验清单至 GitHub Release：
+   - `TermVault-v0.2.0-macos-arm64.zip`
+   - `TermVault-v0.2.0-macos-x86_64.zip`
+   - `tv-v0.2.0-macos-arm64.tar.gz`
+   - `tv-v0.2.0-macos-x86_64.tar.gz`
+   - `SHA256SUMS.txt`
 
 > **说明**：当前自动发版工作流默认采用 ad-hoc 签名（`TERMVAULT_SIGN_IDENTITY=-`）。如需在 CI 中启用 Developer ID 签名与 Apple 公证（Notarization），可在仓库 Secrets 配置证书后扩展 `release.yml`。
 
