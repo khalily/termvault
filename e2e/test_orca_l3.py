@@ -899,6 +899,9 @@ class TestPrepareAppWindowSession(unittest.TestCase):
         self.assertEqual(res["exit_code"], 0)
         self.assertEqual(res["cases"], ["win_ok"])
         self.assertFalse(any(c[0] == "cleanup" for c in h.calls))
+        launch_calls = [c for c in h.calls if c[0] == "launch-app"]
+        self.assertEqual(len(launch_calls), 1)
+        self.assertIn("--no-activate", launch_calls[0])
 
 
 class TestAutoSuiteAndDryRun(unittest.TestCase):

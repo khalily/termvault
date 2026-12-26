@@ -222,7 +222,7 @@ def _swift_inspect_onscreen_windows_source(pid: int, compare_bundle_id: str = ""
         "    windows.append([\"zIndex\": idx, \"layer\": layer, \"width\": width, \"height\": height, \"isMain\": isMain, \"isHUD\": isHUD]); "
         "  }; "
         "}; "
-        "let payload: [String: Any] = [\"pid\": targetPID, \"windows\": windows, \"main_window_count\": windows.filter { ($0[\"isMain\"] as? Bool) == true }.count, \"hud_window_count\": windows.filter { ($0[\"isHUD\"] as? Bool) == true }.count, \"target_main_z\": targetMainIdx ?? NSNull(), \"compare_normal_z\": compareNormalIdx ?? NSNull()]; "
+        "let payload: [String: Any] = [\"pid\": targetPID, \"windows\": windows, \"main_window_count\": windows.filter { ($0[\"isMain\"] as? Bool) == true }.count, \"hud_window_count\": windows.filter { ($0[\"isHUD\"] as? Bool) == true }.count, \"panel_window_count\": windows.filter { (($0[\"layer\"] as? Int) ?? 0) > 0 }.count, \"target_main_z\": targetMainIdx ?? NSNull(), \"compare_normal_z\": compareNormalIdx ?? NSNull()]; "
         "let data = try! JSONSerialization.data(withJSONObject: payload); "
         "FileHandle.standardOutput.write(data)"
     )
@@ -1166,8 +1166,12 @@ def cmd_launch_app(args: argparse.Namespace) -> int:
     )
 
     mode = getattr(args, "mode", "background")
+    no_activate = bool(getattr(args, "no_activate", False))
     executable = Path(manifest["app_bundle"]) / "Contents" / "MacOS" / "TermVault"
-    argv = [str(executable)] if mode == "window" else [str(executable), "--background"]
+    if mode == "window":
+        argv = [str(executable)] + (["--no-activate"] if no_activate else [])
+    else:
+        argv = [str(executable), "--background"]
     try:
         proc = subprocess.Popen(
             argv,
@@ -1221,7 +1225,8 @@ def cmd_launch_app(args: argparse.Namespace) -> int:
                 "Computer Use window capture will be blocked until unlocked\n"
             )
             print("SCREEN_LOCKED=true")
-        _activate_app_by_pid(proc.pid)
+        if not no_activate:
+            _activate_app_by_pid(proc.pid)
 
     manifest["app_pid"] = proc.pid
     manifest["app_mode"] = mode
@@ -1404,7 +1409,7 @@ def _count_visible_app_windows(pid: int) -> int:
         return 0
 
 
-def _ensure_window_app_alive(manifest: Dict[str, Any]) -> int:
+def _ensure_window_app_alive(manifest: Dict[str, Any], *, no_activate: bool = False) -> int:
     pid = manifest.get("app_pid")
     if not pid:
         raise RuntimeError("TermVault E2E app_pid missing from manifest; run launch-app --mode window first")
@@ -1412,7 +1417,8 @@ def _ensure_window_app_alive(manifest: Dict[str, Any]) -> int:
         os.kill(int(pid), 0)
     except OSError as err:
         raise RuntimeError(f"TermVault E2E pid={pid} is not running: {err}") from err
-    _activate_app_by_pid(int(pid))
+    if not no_activate:
+        _activate_app_by_pid(int(pid))
     return int(pid)
 
 
@@ -1453,19 +1459,21 @@ def cmd_trigger(args: argparse.Namespace) -> int:
         (run_dir / verify_cfg["ccache_file"]).unlink(missing_ok=True)
     _record_case_offset(run_dir, case["id"])
 
+    no_activate = bool(getattr(args, "no_activate", False))
+
     if trigger == "window_noop":
-        pid = _ensure_window_app_alive(manifest)
+        pid = _ensure_window_app_alive(manifest, no_activate=no_activate)
         print(f"WINDOW_READY=true pid={pid} case={case['id']}")
         return 0
 
     if trigger == "window_stage_ephemeral_ssh_key":
-        pid = _ensure_window_app_alive(manifest)
+        pid = _ensure_window_app_alive(manifest, no_activate=no_activate)
         fp = _stage_ephemeral_ssh_key(run_dir, manifest)
         print(f"WINDOW_READY=true pid={pid} staged=ephemeral_ssh_key fingerprint={fp}")
         return 0
 
     if trigger in ("window_ssh_sign_deny", "window_ssh_sign_approve"):
-        pid = _ensure_window_app_alive(manifest)
+        pid = _ensure_window_app_alive(manifest, no_activate=no_activate)
         if manifest.get("ssh_sign_pid"):
             _kill_pid(manifest.get("ssh_sign_pid"), "ssh-agent-sign")
             manifest["ssh_sign_pid"] = None
@@ -1476,6 +1484,12 @@ def cmd_trigger(args: argparse.Namespace) -> int:
         sock_path = Path(manifest["data_dir"]) / "ssh-agent.sock"
         err_log = run_dir / "termvault.err.log"
         log_offset = err_log.stat().st_size if err_log.is_file() else 0
+        baseline_panel_count = 0
+        try:
+            baseline_info = _inspect_onscreen_windows(pid)
+            baseline_panel_count = int(baseline_info.get("panel_window_count", 0))
+        except Exception as exc:
+            sys.stderr.write(f"[trigger] warning: baseline window inspect failed: {exc}\n")
         proc = subprocess.Popen(
             [
                 fixture_bin,
@@ -1499,15 +1513,30 @@ def cmd_trigger(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + 6.0
         sheet_seen = False
         while time.monotonic() < deadline:
-            if _count_visible_app_windows(pid) >= 2:
-                sheet_seen = True
-                break
             if err_log.is_file():
                 with open(err_log, "rb") as fh:
                     fh.seek(log_offset)
-                    if "requesting SSH authorization" in fh.read().decode("utf-8", errors="replace"):
+                    log_chunk = fh.read().decode("utf-8", errors="replace")
+                    if (
+                        "SSH authorization sheet requested" in log_chunk
+                        or "requesting SSH authorization" in log_chunk
+                    ):
                         sheet_seen = True
                         break
+            try:
+                win_info = _inspect_onscreen_windows(pid)
+                windows_list = win_info.get("windows") or []
+                if any(int(w.get("layer", 0)) == 8 for w in windows_list if isinstance(w, dict)):
+                    sheet_seen = True
+                    break
+                if int(win_info.get("panel_window_count", 0)) > baseline_panel_count:
+                    sheet_seen = True
+                    break
+                if len(windows_list) >= 2:
+                    sheet_seen = True
+                    break
+            except Exception as exc:
+                sys.stderr.write(f"[trigger] warning: window inspect failed: {exc}\n")
             if proc.poll() is not None:
                 break
             time.sleep(0.15)
@@ -1523,6 +1552,7 @@ def cmd_trigger(args: argparse.Namespace) -> int:
             mode="window",
             locked=False,
             preserve_defaults=True,
+            no_activate=no_activate,
         )
         rc = cmd_launch_app(relaunch_args)
         if rc != 0:
@@ -3002,6 +3032,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--mode", choices=["background", "window"], default="background")
     p_launch.add_argument("--locked", action="store_true", help="Disable wrapper auto-unlock")
     p_launch.add_argument("--preserve-defaults", action="store_true", help="Keep E2E defaults across relaunch")
+    p_launch.add_argument("--no-activate", action="store_true", help="Do not bring TermVault E2E to the foreground on launch")
     p_launch.set_defaults(func=cmd_launch_app)
 
     p_screen = sub.add_parser("check-screen", help="Check whether macOS session screen is locked")
@@ -3025,6 +3056,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "ghostty-applescript", "manual"],
         default="auto",
     )
+    p_trigger.add_argument("--no-activate", action="store_true", help="Do not activate TermVault E2E in window triggers")
     p_trigger.set_defaults(func=cmd_trigger)
 
     p_verify = sub.add_parser("verify", help="Verify case marker, klist, logs, and secret hygiene")

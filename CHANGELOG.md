@@ -18,6 +18,8 @@
 - 新增脱敏运行时诊断脚本（`scripts/diag-runtime.sh` / `make diag-runtime`）、Worktree 初始化脚本（`scripts/worktree-setup.sh`）与项目级 Skill（`.agents/skills/tv-e2e/SKILL.md`），并在 `AGENTS.md` / `SECURITY.md` 补全 macOS 运行时排障铁律、可选 Accessibility 只读边界及当轮/合并前 L3 自动路由门禁。
 - 新增直连 Ghostty（非 `tmux`）远端 SSH `kinit` 回归用例 `direct_ssh_remote_kinit`（扩展 `core/cmd/tv-e2e-fixture` 支持公钥登录 PTY 远端密码提示模拟，接入 L2 无头探针、L3 `terminal_hud` 必测用例、`expect_banner_contains_any` / `log_must_contain_any` 断言与 `*.pub` 清理）。
 - 新增 Orca 后台无打扰 L3 E2E 执行器（`e2e/orca_l3.py`、`e2e/test_orca_l3.py`、`e2e/ORCA_L3_PROTOCOL.md`、`orca.yaml` 与 `Makefile` `e2e-orca-*` 目标），移除 `AGENTS.md` 中的同步 `ask_question` L3 确认弹窗门禁，改为未锁屏直接后台静默执行、锁屏记为 `L3_DEFERRED_LOCKED`。
+- 新增主窗口标准 macOS 快捷键（`⌘N` 新建终端密码、`⇧⌘N` 导入/生成 SSH 密钥、`⌘F` 聚焦搜索框、`⌘,` 打开设置、`⌘L` 锁定密码库）与工具栏「新建」菜单自定义无障碍操作（`toolbar-new-menu`），便于键盘与后台无障碍自动化操作。
+- 新增 E2E 隔离启动与触发 `--no-activate` 模式（`TermVaultApp`、`e2e/harness.py`、`e2e/orca_l3.py`），并扩展 `inspect-windows` 的 `panel_window_count` 与脱敏 `SSH authorization sheet requested` 日志标记以兼容主窗最小化/后台场景。
 
 ### 修复
 
@@ -32,6 +34,7 @@
 - 为删除条目、密码显隐、备注、私钥 PEM 文本区及 Quick Access 关闭按钮补充显式 Accessibility 标签与提示，并确保非 `--background` 启动时主窗口主动激活前置。
 - 修复非 tmux 的直连 SSH 远程会话中执行 `kinit` / `sudo` / `passwd` 等命令时因本地 TTY 处于 raw 模式而无法自动弹窗的问题（新增静默授权门控的辅助功能屏幕尾部识别与 Ghostty 聚焦标签页标题回退，补齐手动 `⌥⌘\` `.remoteRawSession` 支持与 `promptHint` 候选排序加权，并在设置页提供辅助功能授权状态与入口）。
 - 修复 `tmux` 远程会话密码提示探测仅检查末尾 3 行导致命令退出后状态不重置、以及远端状态栏遮挡提示识别的问题（改为基于 `#{cursor_y}` 精准截取光标行及上一折行）。
+- 修复主窗口工具栏「新建」菜单语义标签被 `plus` 图标覆盖为「添加」的问题，并新增 AppKit AX 同步表单/搜索/下拉选择器/编辑器控件（`AccessibleControls.swift`）及浮窗 `NSPanel` 标题与无障碍角色元数据（`Quick Access` / `SSH 签名授权请求`），提升后台无障碍写入与多窗口枚举稳定性。
 
 ### 变更
 

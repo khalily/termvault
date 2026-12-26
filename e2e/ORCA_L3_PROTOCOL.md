@@ -38,8 +38,9 @@ python3 -B e2e/orca_l3.py run --suite terminal_hud
    - 若返回 `L3_STATUS=DEFERRED_LOCKED`：记录延后状态，不阻塞当前开发迭代。
    - 若返回 `L3_STATUS=SESSION_READY`：读取输出中的 `run_dir`。
 2. 按 `e2e/cases/catalog.json` 顺序对全部 `suite == "app_window"` 用例循环执行：
-   - 触发：`python3 -B e2e/harness.py trigger --run-dir "$RUN_DIR" --case "<case_id>"`
-   - 交互：使用后台 `orca computer`（`get-app-state --no-screenshot`、`wait --text`、`click --element-index`、`set-value --value-stdin`、`type-text --element-index --text-stdin`、`press-key`、`hotkey --key CmdOrCtrl+V`）逐步完成 `cua.steps`（解锁前先取消勾选「启用 Touch ID 快速解锁（重启后依然有效）」）。
+   - 触发：`python3 -B e2e/harness.py trigger --run-dir "$RUN_DIR" --case "<case_id>" --no-activate`
+   - 多窗口定位：涉及浮窗 `NSPanel`（`Quick Access`、`SSH 签名授权请求`）时，先运行 `orca computer list-windows --app io.termvault.app.e2e --json`，按 `--window-id <id>` 精准读取与操作浮窗，避免误操作主窗口。
+   - 交互：使用后台 `orca computer`（`get-app-state --no-screenshot`、`wait --text`、`click --element-index`、`set-value --value-stdin`、`type-text --element-index --text-stdin`、`perform-secondary-action`、`press-key`、`hotkey --key CmdOrCtrl+V`）逐步完成 `cua.steps`（解锁前先取消勾选「启用 Touch ID 快速解锁（重启后依然有效）」）。
    - 校验：`python3 -B e2e/harness.py verify --run-dir "$RUN_DIR" --case "<case_id>"`
 3. 清理：全部通过执行 `cleanup --run-dir "$RUN_DIR"`，有失败执行 `cleanup --run-dir "$RUN_DIR" --keep-logs`。
 

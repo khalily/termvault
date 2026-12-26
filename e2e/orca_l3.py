@@ -733,7 +733,10 @@ def prepare_app_window_session(
                 "run_dir": run_dir,
                 "notes": [f"probe failed (rc={probe.returncode}): {detail}"],
             }
-        launch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "window"], timeout=60.0)
+        launch = harness_fn(
+            ["launch-app", "--run-dir", run_dir, "--mode", "window", "--no-activate"],
+            timeout=60.0,
+        )
         if launch.returncode != 0:
             detail = (launch.stderr or launch.stdout).strip()[:240]
             return {

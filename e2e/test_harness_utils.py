@@ -660,5 +660,170 @@ class TestReviewHardening(unittest.TestCase):
             self.assertTrue((run_dir / ".keep-logs").is_file())
 
 
+class TestAppWindowAutomationHelpers(unittest.TestCase):
+    def test_ssh_sign_trigger_detects_panel_window_even_when_main_window_minimized(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-ssh-panel.") as td:
+            run_dir = Path(td) / "tv-e2e.sshpanel"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            (run_dir / "results").mkdir(parents=True)
+            data_dir = run_dir / "data"
+            data_dir.mkdir(parents=True)
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_dir": str(run_dir.resolve()),
+                    "data_dir": str(data_dir),
+                    "app_pid": 12345,
+                    "fixture_bin": "/usr/bin/true",
+                },
+            )
+            fake_proc = mock.Mock(pid=54321)
+            fake_proc.poll.return_value = None
+            args = argparse.Namespace(
+                run_dir=str(run_dir),
+                case="window_ssh_auth_deny",
+                backend="auto",
+                no_activate=True,
+            )
+            with (
+                mock.patch.object(harness.os, "kill"),
+                mock.patch.object(harness, "_activate_app_by_pid") as mock_activate,
+                mock.patch.object(harness.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(harness, "_count_visible_app_windows") as mock_count,
+                mock.patch.object(
+                    harness,
+                    "_inspect_onscreen_windows",
+                    side_effect=[
+                        {"panel_window_count": 0, "windows": []},
+                        {"panel_window_count": 1, "windows": [{"layer": 8}]},
+                    ],
+                ),
+            ):
+                rc = harness.cmd_trigger(args)
+            self.assertEqual(rc, 0)
+            mock_activate.assert_not_called()
+            mock_count.assert_not_called()
+
+    def test_ssh_sign_trigger_detects_swift_sheet_requested_log_marker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-ssh-log.") as td:
+            run_dir = Path(td) / "tv-e2e.sshlog"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            (run_dir / "results").mkdir(parents=True)
+            data_dir = run_dir / "data"
+            data_dir.mkdir(parents=True)
+            err_log = run_dir / "termvault.err.log"
+            err_log.write_text("", encoding="utf-8")
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_dir": str(run_dir.resolve()),
+                    "data_dir": str(data_dir),
+                    "app_pid": 12345,
+                    "fixture_bin": "/usr/bin/true",
+                },
+            )
+            fake_proc = mock.Mock(pid=54321)
+            fake_proc.poll.return_value = None
+
+            def write_log_on_popen(*_args, **_kwargs):
+                err_log.write_text(
+                    "[2026-12-26T00:00:00.000Z] [INFO] [AppModel] SSH authorization sheet requested locked=false\n",
+                    encoding="utf-8",
+                )
+                return fake_proc
+
+            args = argparse.Namespace(
+                run_dir=str(run_dir),
+                case="window_ssh_auth_deny",
+                backend="auto",
+                no_activate=True,
+            )
+            with (
+                mock.patch.object(harness.os, "kill"),
+                mock.patch.object(harness, "_activate_app_by_pid"),
+                mock.patch.object(harness.subprocess, "Popen", side_effect=write_log_on_popen),
+                mock.patch.object(
+                    harness,
+                    "_inspect_onscreen_windows",
+                    return_value={"panel_window_count": 0, "windows": []},
+                ) as mock_inspect,
+            ):
+                rc = harness.cmd_trigger(args)
+            self.assertEqual(rc, 0)
+            # Only the baseline call should run before the log marker matches.
+            self.assertEqual(mock_inspect.call_count, 1)
+
+    def test_launch_app_and_trigger_no_activate_skip_activate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tv-no-act.") as td:
+            run_dir = Path(td) / "tv-e2e.noact"
+            data_dir = run_dir / "data"
+            app_bundle = run_dir / f"{harness.E2E_APP_NAME}.app"
+            (run_dir / "case_offsets").mkdir(parents=True)
+            data_dir.mkdir(parents=True)
+            (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (app_bundle / "Contents" / "MacOS" / "TermVault").write_text("#!/bin/sh\n", encoding="utf-8")
+            err_log = run_dir / "termvault.err.log"
+            err_log.write_text("", encoding="utf-8")
+            harness.save_manifest(
+                run_dir,
+                {
+                    "run_id": "test-run-id",
+                    "run_dir": str(run_dir.resolve()),
+                    "data_dir": str(data_dir),
+                    "vault_path": str(run_dir / "fixture.kdbx"),
+                    "wrapper_bin": "/usr/bin/true",
+                    "core_bin": "/usr/bin/true",
+                    "tmux_tmpdir": str(run_dir),
+                    "app_bundle": str(app_bundle),
+                    "app_pid": None,
+                },
+            )
+            spawned_argv: list[list[str]] = []
+            fake_proc = mock.Mock(pid=22222)
+            fake_proc.poll.return_value = None
+
+            def fake_popen(argv, **_kwargs):
+                spawned_argv.append(list(argv))
+                err_log.write_text(
+                    "[2026-12-26T00:00:00.000Z] [INFO] [AppModel] TermVault initialized\n",
+                    encoding="utf-8",
+                )
+                return fake_proc
+
+            launch_args = argparse.Namespace(
+                run_dir=str(run_dir),
+                mode="window",
+                locked=True,
+                preserve_defaults=True,
+                no_activate=True,
+            )
+            with (
+                mock.patch.object(harness, "_is_prod_termvault_running", return_value=False),
+                mock.patch.object(harness, "_is_screen_locked", return_value=False),
+                mock.patch.object(harness, "_has_visible_app_window", return_value=True),
+                mock.patch.object(harness, "_activate_app_by_pid") as mock_activate,
+                mock.patch.object(harness.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                rc = harness.cmd_launch_app(launch_args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(spawned_argv), 1)
+            self.assertIn("--no-activate", spawned_argv[0])
+            mock_activate.assert_not_called()
+
+            trig_args = argparse.Namespace(
+                run_dir=str(run_dir),
+                case="window_navigation_and_search",
+                backend="auto",
+                no_activate=True,
+            )
+            with (
+                mock.patch.object(harness.os, "kill"),
+                mock.patch.object(harness, "_activate_app_by_pid") as mock_activate2,
+            ):
+                rc2 = harness.cmd_trigger(trig_args)
+            self.assertEqual(rc2, 0)
+            mock_activate2.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
