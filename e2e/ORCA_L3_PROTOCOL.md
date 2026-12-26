@@ -39,7 +39,8 @@ python3 -B e2e/orca_l3.py run --suite terminal_hud
    - 若返回 `L3_STATUS=SESSION_READY`：读取输出中的 `run_dir`。
 2. 按 `e2e/cases/catalog.json` 顺序对全部 `suite == "app_window"` 用例循环执行：
    - 触发：`python3 -B e2e/harness.py trigger --run-dir "$RUN_DIR" --case "<case_id>" --no-activate`
-   - 多窗口定位：涉及浮窗 `NSPanel`（`Quick Access`、`SSH 签名授权请求`）时，先运行 `orca computer list-windows --app io.termvault.app.e2e --json`，按 `--window-id <id>` 精准读取与操作浮窗，避免误操作主窗口。
+   - 工具栏新建入口：macOS `ToolbarItemGroup` 仍将含 `plus` 图标的菜单暴露为 `menu button 添加`，但其 `Secondary Actions` 提供「新建终端密码 / TOTP」与「导入 / 生成 SSH 密钥」（可用 `perform-secondary-action` 后台直达，亦可用 `hotkey --key CmdOrCtrl+N` / `CmdOrCtrl+Shift+N`）。
+   - 浮窗 `NSPanel` 定位：`orca computer list-windows` 会过滤 `layer > 0` 浮窗（`Quick Access`、`SSH 签名授权请求`）；配合 `--no-activate` 时，`BackgroundWindowParker` 会在浮窗打开期间自动停泊主窗口，直接调用 `get-app-state --app io.termvault.app.e2e --no-screenshot` 即可读取并操作当前浮窗，关闭/拒绝/允许后主窗口会自动在后台恢复（`orderBack`）。
    - 交互：使用后台 `orca computer`（`get-app-state --no-screenshot`、`wait --text`、`click --element-index`、`set-value --value-stdin`、`type-text --element-index --text-stdin`、`perform-secondary-action`、`press-key`、`hotkey --key CmdOrCtrl+V`）逐步完成 `cua.steps`（解锁前先取消勾选「启用 Touch ID 快速解锁（重启后依然有效）」）。
    - 校验：`python3 -B e2e/harness.py verify --run-dir "$RUN_DIR" --case "<case_id>"`
 3. 清理：全部通过执行 `cleanup --run-dir "$RUN_DIR"`，有失败执行 `cleanup --run-dir "$RUN_DIR" --keep-logs`。

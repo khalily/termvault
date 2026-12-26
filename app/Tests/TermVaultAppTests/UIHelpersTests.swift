@@ -149,4 +149,13 @@ final class UIHelpersTests: XCTestCase {
         let rankedNested = AppModel.rankEntries([bastion, ecs], query: "", terminal: nestedSSHTerm)
         XCTAssertEqual(rankedNested.first?.title, "ecs")
     }
+
+    @MainActor
+    func testPreviousExternalAppPIDIgnoresSelfAndNil() {
+        XCTAssertEqual(AppModel.previousExternalAppPID(frontmostPID: nil, selfPID: 4200), 0)
+        XCTAssertEqual(AppModel.previousExternalAppPID(frontmostPID: 0, selfPID: 4200), 0)
+        XCTAssertEqual(AppModel.previousExternalAppPID(frontmostPID: -1, selfPID: 4200), 0)
+        XCTAssertEqual(AppModel.previousExternalAppPID(frontmostPID: 4200, selfPID: 4200), 0)
+        XCTAssertEqual(AppModel.previousExternalAppPID(frontmostPID: 9999, selfPID: 4200), 9999)
+    }
 }

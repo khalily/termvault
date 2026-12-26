@@ -34,7 +34,8 @@
 - 为删除条目、密码显隐、备注、私钥 PEM 文本区及 Quick Access 关闭按钮补充显式 Accessibility 标签与提示，并确保非 `--background` 启动时主窗口主动激活前置。
 - 修复非 tmux 的直连 SSH 远程会话中执行 `kinit` / `sudo` / `passwd` 等命令时因本地 TTY 处于 raw 模式而无法自动弹窗的问题（新增静默授权门控的辅助功能屏幕尾部识别与 Ghostty 聚焦标签页标题回退，补齐手动 `⌥⌘\` `.remoteRawSession` 支持与 `promptHint` 候选排序加权，并在设置页提供辅助功能授权状态与入口）。
 - 修复 `tmux` 远程会话密码提示探测仅检查末尾 3 行导致命令退出后状态不重置、以及远端状态栏遮挡提示识别的问题（改为基于 `#{cursor_y}` 精准截取光标行及上一折行）。
-- 修复主窗口工具栏「新建」菜单语义标签被 `plus` 图标覆盖为「添加」的问题，并新增 AppKit AX 同步表单/搜索/下拉选择器/编辑器控件（`AccessibleControls.swift`）及浮窗 `NSPanel` 标题与无障碍角色元数据（`Quick Access` / `SSH 签名授权请求`），提升后台无障碍写入与多窗口枚举稳定性。
+- 新增 AppKit AX 同步表单/搜索/下拉选择器/编辑器控件（`AccessibleControls.swift`）及浮窗 `NSPanel` 标题与无障碍角色元数据（`Quick Access` / `SSH 签名授权请求`），提升后台无障碍写入稳定性（注：macOS `ToolbarItemGroup` 仍按 `plus` 图标呈现「添加」，现已补充自定义无障碍操作与快捷键）。
+- 修复从后台打开的 Quick Access 面板执行隐匿复制/复制公钥或关闭 SSH 签名授权面板后未交还前台激活权、导致 `BackgroundWindowParker` 停泊的主窗口未在后台自动归位的问题。
 
 ### 变更
 

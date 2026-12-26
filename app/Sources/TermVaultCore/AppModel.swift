@@ -77,6 +77,7 @@ public final class AppModel: ObservableObject {
 
     private var activePromptKey: String?
     private var previousExternalAppPID: pid_t = 0
+    private var sshAuthPreviousAppPID: pid_t = 0
     private var quickAccessResignGuard = QuickAccessResignGuard()
 
     // In-memory master password cache ONLY while unlocked for external iCloud reload.
@@ -650,6 +651,13 @@ public final class AppModel: ObservableObject {
 
     // MARK: - Quick Access HUD & Injection
 
+    public static func previousExternalAppPID(frontmostPID: pid_t?, selfPID: pid_t) -> pid_t {
+        guard let pid = frontmostPID, pid > 0, pid != selfPID else {
+            return 0
+        }
+        return pid
+    }
+
     public func toggleQuickAccessHUD() async {
         if quickAccessController?.isVisible == true {
             closeQuickAccessHUD()
@@ -657,11 +665,10 @@ public final class AppModel: ObservableObject {
         }
         // Capture frontmost terminal context via pure kernel TTY inspection BEFORE showing HUD.
         if let frontApp = NSWorkspace.shared.frontmostApplication {
-            if frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                previousExternalAppPID = frontApp.processIdentifier
-            } else {
-                previousExternalAppPID = 0
-            }
+            previousExternalAppPID = Self.previousExternalAppPID(
+                frontmostPID: frontApp.processIdentifier,
+                selfPID: ProcessInfo.processInfo.processIdentifier
+            )
             if TTYInspector.isSupportedTerminal(bundleID: frontApp.bundleIdentifier, name: frontApp.localizedName) {
                 let focusedGhostty = (frontApp.bundleIdentifier == GhosttyBridge.bundleIdentifier)
                     ? GhosttyBridge.focusedTerminalIfAuthorized()
@@ -791,7 +798,7 @@ public final class AppModel: ObservableObject {
         autoLock.recordActivity()
         if entry.isSSHKey {
             await copyPublicKey(entry)
-            closeQuickAccessHUD()
+            closeQuickAccessHUD(restorePreviousApp: true)
             return
         }
 
@@ -802,7 +809,7 @@ public final class AppModel: ObservableObject {
             } else {
                 await copyPassword(entry)
             }
-            closeQuickAccessHUD()
+            closeQuickAccessHUD(restorePreviousApp: true)
             showToast("已拦截自动输入：请确认在密码框后按 ⌘V（30s 自动清空）", isWarning: true)
             return
         }
@@ -913,6 +920,10 @@ public final class AppModel: ObservableObject {
         }
 
         return await withCheckedContinuation { cont in
+            self.sshAuthPreviousAppPID = Self.previousExternalAppPID(
+                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                selfPID: ProcessInfo.processInfo.processIdentifier
+            )
             self.sshAuthContinuation = cont
             self.activeSSHAuth = req
             TVLog.info("AppModel", "SSH authorization sheet requested locked=\(req.vaultLocked)")
@@ -980,9 +991,14 @@ public final class AppModel: ObservableObject {
     }
 
     private func finishSSHAuth(_ resp: AuthCallbackResponse) {
+        let prevPID = sshAuthPreviousAppPID
+        sshAuthPreviousAppPID = 0
         unlockError = nil
         activeSSHAuth = nil
         sshAuthController?.hide()
+        if prevPID > 0 {
+            reactivateApp(pid: prevPID)
+        }
         if let cont = sshAuthContinuation {
             sshAuthContinuation = nil
             cont.resume(returning: resp)
