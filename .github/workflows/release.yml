@@ -46,6 +46,10 @@ jobs:
           else
             TAG="${INPUT_TAG:-v${PLIST_VER}}"
           fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$'; then
+            echo "::error::非法版本号 Tag 格式: ${TAG}"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Run quality and hygiene checks

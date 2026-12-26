@@ -42,7 +42,7 @@
 当前开源 Release 默认采用 ad-hoc 签名，首次启动前请先移除隔离属性：
 
 ```bash
-unzip TermVault-v0.1.0-macos-arm64.zip -d /Applications/
+ditto -x -k TermVault-v0.1.0-macos-arm64.zip /Applications/
 xattr -cr /Applications/TermVault.app
 open /Applications/TermVault.app
 ```

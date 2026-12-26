@@ -1,6 +1,7 @@
 package kdbx
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,6 +326,19 @@ func TestVaultStoreCreateRefusesOverwrite(t *testing.T) {
 	}
 	if string(got) != string(sentinel) {
 		t.Fatalf("existing file was modified")
+	}
+
+	// Dangling symlink must also be refused without creating the link target.
+	linkPath := filepath.Join(dir, "dangling.kdbx")
+	targetPath := filepath.Join(dir, "never-created.kdbx")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+	if err := store.Create(linkPath, "pw", "", "Symlink"); err == nil {
+		t.Fatalf("expected Create to refuse dangling symlink")
+	}
+	if _, err := os.Lstat(targetPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink target should not have been created, got err=%v", err)
 	}
 }
 

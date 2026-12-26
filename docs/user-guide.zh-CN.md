@@ -31,7 +31,7 @@
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-unzip TermVault-v0.1.0-macos-arm64.zip -d /Applications/
+ditto -x -k TermVault-v0.1.0-macos-arm64.zip /Applications/
 xattr -cr /Applications/TermVault.app
 mkdir -p ~/.local/bin
 tar -xzf tv-v0.1.0-macos-arm64.tar.gz -C ~/.local/bin

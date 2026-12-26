@@ -187,6 +187,7 @@ public struct CreateVaultSheet: View {
     }
 
     private func submit() {
+        guard !model.isBusy else { return }
         if let validationError = CreateVaultValidator.validate(
             path: savePath,
             password: password,
@@ -215,7 +216,11 @@ public struct CreateVaultSheet: View {
                 password = ""
                 confirmPassword = ""
                 dismiss()
-                onCreated?()
+                if let onCreated {
+                    DispatchQueue.main.async {
+                        onCreated()
+                    }
+                }
             } else {
                 errorMessage = model.unlockError ?? "创建密码库失败"
             }

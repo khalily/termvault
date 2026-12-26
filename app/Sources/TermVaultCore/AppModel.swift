@@ -357,8 +357,13 @@ public final class AppModel: ObservableObject {
     }
 
     public func switchVault(to path: String) async {
+        let changed = path != vaultPath
         if isUnlocked {
             await lockVault()
+        }
+        if changed {
+            bioStore.clear()
+            updateKeyFilePath("")
         }
         updateVaultPath(path)
         unlockError = nil
@@ -388,12 +393,16 @@ public final class AppModel: ObservableObject {
         defer { isBusy = false }
 
         do {
+            let previousPath = self.vaultPath
             let st = try await core.createVault(
                 path: cleanPath,
                 password: password,
                 keyFilePath: keyFilePath,
                 databaseName: databaseName
             )
+            if cleanPath != previousPath && !enableTouchID {
+                bioStore.clear()
+            }
             self.vaultPath = cleanPath
             UserDefaults.standard.set(cleanPath, forKey: "tv.vaultPath")
             self.keyFilePath = keyFilePath
@@ -403,6 +412,8 @@ public final class AppModel: ObservableObject {
 
             self.status = st
             self.activeMasterPassword = password
+            self.entries = []
+            self.searchText = ""
             self.selectedSection = .all
             self.selectedEntryID = nil
             self.selectedSecret = nil

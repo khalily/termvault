@@ -31,11 +31,14 @@ def _require_env(name: str) -> str:
     return value
 
 
-def _is_within_dir(candidate: str, allowed_dir: Path) -> bool:
-    if not candidate:
+def _is_within_dir(candidate: object, allowed_dir: Path) -> bool:
+    if not isinstance(candidate, str):
+        return False
+    cleaned = candidate.strip()
+    if not cleaned:
         return False
     try:
-        resolved = Path(candidate).expanduser().resolve()
+        resolved = Path(cleaned).expanduser().resolve()
         resolved.relative_to(allowed_dir)
         return True
     except (OSError, ValueError):
@@ -148,21 +151,31 @@ def main() -> int:
                         continue
 
                     method = msg.get("method")
-                    params = msg.get("params") or {}
+                    raw_params = msg.get("params")
+                    params = raw_params if isinstance(raw_params, dict) else {}
                     req_id = msg.get("id")
                     if method == "vault.open":
                         target = params.get("path", "")
-                        if not _is_within_dir(target, allowed_vault_dir):
+                        key_file = params.get("keyFilePath", "")
+                        if not _is_within_dir(target, allowed_vault_dir) or (
+                            isinstance(key_file, str) and key_file.strip() and not _is_within_dir(key_file, allowed_vault_dir)
+                        ) or (key_file not in (None, "") and not isinstance(key_file, str)):
                             _reject_outside(req_id, "vault.open")
                             continue
                     elif method == "vault.create":
                         target = params.get("path", "")
-                        if not _is_within_dir(target, allowed_vault_dir):
+                        key_file = params.get("keyFilePath", "")
+                        if not _is_within_dir(target, allowed_vault_dir) or (
+                            isinstance(key_file, str) and key_file.strip() and not _is_within_dir(key_file, allowed_vault_dir)
+                        ) or (key_file not in (None, "") and not isinstance(key_file, str)):
                             _reject_outside(req_id, "vault.create")
                             continue
                     elif method == "vault.reload":
                         target = params.get("path", "")
-                        if target and not _is_within_dir(target, allowed_vault_dir):
+                        key_file = params.get("keyFilePath", "")
+                        if (target not in (None, "") and not _is_within_dir(target, allowed_vault_dir)) or (
+                            isinstance(key_file, str) and key_file.strip() and not _is_within_dir(key_file, allowed_vault_dir)
+                        ) or (key_file not in (None, "") and not isinstance(key_file, str)):
                             _reject_outside(req_id, "vault.reload")
                             continue
                     elif method == "vault.backup":

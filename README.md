@@ -42,7 +42,7 @@ Download the archive matching your Mac (`arm64` for Apple Silicon, `x86_64` for 
 Because open-source releases are currently ad-hoc signed, remove the quarantine attribute before first launch:
 
 ```bash
-unzip TermVault-v0.1.0-macos-arm64.zip -d /Applications/
+ditto -x -k TermVault-v0.1.0-macos-arm64.zip /Applications/
 xattr -cr /Applications/TermVault.app
 open /Applications/TermVault.app
 ```

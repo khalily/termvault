@@ -285,10 +285,10 @@ func (s *VaultStore) Create(path, password, keyFilePath, databaseName string) er
 	if password == "" && cleanKeyFile == "" {
 		return fmt.Errorf("%w: master password or key file is required", ErrInvalidArgument)
 	}
-	if _, err := os.Stat(cleanPath); err == nil {
+	if _, err := os.Lstat(cleanPath); err == nil {
 		return fmt.Errorf("vault already exists at %s: %w", cleanPath, os.ErrExist)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat vault %s: %w", cleanPath, err)
+		return fmt.Errorf("lstat vault %s: %w", cleanPath, err)
 	}
 
 	var keyData []byte
@@ -338,7 +338,7 @@ func (s *VaultStore) Create(path, password, keyFilePath, databaseName string) er
 	if err != nil {
 		return fmt.Errorf("round-trip integrity check failed: %w", err)
 	}
-	if err := writeFileAtomic0600(cleanPath, encoded); err != nil {
+	if err := writeFileExclusive0600(cleanPath, encoded); err != nil {
 		return err
 	}
 
@@ -1135,6 +1135,43 @@ func writeFileAtomic0600(path string, data []byte) error {
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		return fmt.Errorf("chmod final file %s: %w", path, err)
+	}
+	success = true
+	return nil
+}
+
+func writeFileExclusive0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create dir %s: %w", dir, err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("vault already exists at %s: %w", path, os.ErrExist)
+		}
+		return fmt.Errorf("create vault file %s: %w", path, err)
+	}
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(path)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod vault file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write vault file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("fsync vault file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close vault file: %w", err)
 	}
 	success = true
 	return nil

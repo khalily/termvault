@@ -194,7 +194,7 @@ public struct UnlockView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "kdbx") ?? .data]
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            model.updateVaultPath(url.path)
+            Task { await model.switchVault(to: url.path) }
         }
     }
 

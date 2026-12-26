@@ -1501,6 +1501,10 @@ class TestVaultcoreWrapperSandbox(unittest.TestCase):
             requests = [
                 json.dumps({"id": 1, "method": "vault.create", "params": {"path": str(outside_dir / "escape.kdbx")}}),
                 json.dumps({"id": 2, "method": "vault.create", "params": {"path": str(sandbox_dir / "new.kdbx")}}),
+                json.dumps({"id": 3, "method": "vault.create", "params": {"path": " " + str(outside_dir / "space.kdbx")}}),
+                json.dumps({"id": 4, "method": "vault.create", "params": {"path": 12345}}),
+                json.dumps({"id": 5, "method": "vault.create", "params": {"path": str(sandbox_dir / "new2.kdbx"), "keyFilePath": str(outside_dir / "secret.keyx")}}),
+                json.dumps({"id": 6, "method": "vault.open", "params": {"path": str(vault_path), "keyFilePath": str(outside_dir / "secret.keyx")}}),
             ]
             proc = subprocess.run(
                 [sys.executable, "-B", str(wrapper), "--data-dir", str(data_dir)],
@@ -1509,12 +1513,14 @@ class TestVaultcoreWrapperSandbox(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
                 env=env,
+                cwd=str(sandbox_dir),
                 timeout=10,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             responses = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
-            self.assertIn(1, responses)
-            self.assertEqual(responses[1].get("error", {}).get("code"), -32099, responses[1])
+            for blocked_id in (1, 3, 4, 5, 6):
+                self.assertIn(blocked_id, responses)
+                self.assertEqual(responses[blocked_id].get("error", {}).get("code"), -32099, responses[blocked_id])
             self.assertIn(2, responses)
             self.assertEqual(
                 responses[2].get("result", {}).get("echoed_method"),
