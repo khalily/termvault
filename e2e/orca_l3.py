@@ -374,6 +374,29 @@ def _read_latest_ax_trusted(run_dir: str) -> Optional[bool]:
     return matches[-1] == "true"
 
 
+def _has_detected_prompt_since_case_offset(run_dir: str, case_id: str) -> bool:
+    if not run_dir:
+        return False
+    err_log = Path(run_dir) / "termvault.err.log"
+    if not err_log.is_file():
+        return False
+    log_offset = 0
+    offset_file = Path(run_dir) / "case_offsets" / f"{case_id}.json"
+    if offset_file.is_file():
+        try:
+            log_offset = int(json.loads(offset_file.read_text(encoding="utf-8")).get("log_offset", 0))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            log_offset = 0
+    try:
+        with open(err_log, "rb") as fh:
+            if log_offset > 0:
+                fh.seek(log_offset)
+            slice_text = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return "Detected prompt" in slice_text
+
+
 def _safe_wait_for_banner(
     orca_client: Any,
     cua_cfg: Dict[str, Any],
@@ -517,22 +540,37 @@ def run_terminal_hud_suite(
                 tree_text = _safe_wait_for_banner(orca_client, cua_cfg, timeout_ms=10000)
                 ok, detail = check_banner_and_top_entry(tree_text, cua_cfg)
                 if not ok:
-                    if (
-                        case_id == "direct_ssh_remote_kinit"
-                        and not tree_text.strip()
-                        and _read_latest_ax_trusted(run_dir) is False
-                    ):
-                        entry_rec["status"] = "BLOCKED"
-                        obs = (
-                            f"TCC BLOCKED: no HUD popup for {case_id} "
-                            "(axTrusted=false; io.termvault.app.e2e lacks Accessibility and Ghostty Automation permission)"
-                        )
-                        if not manage_prod_app and harness._is_prod_termvault_running():
-                            obs += "; production io.termvault.app is running (pass --manage-prod-app to pause during direct Ghostty cases)"
-                        entry_rec["observation"] = obs
-                        result["status"] = "BLOCKED"
-                        result["exit_code"] = 3
-                        return result
+                    if not tree_text.strip():
+                        if harness._is_screen_locked():
+                            if allow_locked_defer:
+                                entry_rec["status"] = "DEFERRED_LOCKED"
+                                entry_rec["observation"] = "macOS screen locked mid-run; deferred without blocking"
+                                result["status"] = "DEFERRED_LOCKED"
+                                result["exit_code"] = 0
+                            else:
+                                entry_rec["status"] = "BLOCKED"
+                                entry_rec["observation"] = "macOS screen locked mid-run (SCREEN_LOCKED=true)"
+                                result["status"] = "BLOCKED"
+                                result["exit_code"] = 4
+                            return result
+                        if case_id == "direct_ssh_remote_kinit" and _read_latest_ax_trusted(run_dir) is False:
+                            if not _has_detected_prompt_since_case_offset(run_dir, case_id):
+                                entry_rec["status"] = "BLOCKED"
+                                obs = (
+                                    f"TCC BLOCKED: no HUD popup for {case_id} "
+                                    "(axTrusted=false; io.termvault.app.e2e lacks Accessibility and Ghostty Automation permission)"
+                                )
+                                if not manage_prod_app and harness._is_prod_termvault_running():
+                                    obs += "; production io.termvault.app is running (pass --manage-prod-app to pause during direct Ghostty cases)"
+                                entry_rec["observation"] = obs
+                                result["status"] = "BLOCKED"
+                                result["exit_code"] = 3
+                                return result
+                            entry_rec["observation"] = (
+                                f"pre-return guard aborted: {detail} "
+                                "(prompt was detected in log; possible focus/prod-app interference — pass --manage-prod-app)"
+                            )
+                            return result
                     entry_rec["observation"] = f"pre-return guard aborted: {detail}"
                     return result
 

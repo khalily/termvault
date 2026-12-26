@@ -727,6 +727,7 @@ class TestRunTerminalHudSuite(unittest.TestCase):
                 ]
             )
             with (
+                mock.patch.object(orca_l3.harness, "_is_screen_locked", return_value=False),
                 mock.patch.object(orca_l3.harness, "_is_prod_termvault_running", return_value=True),
                 mock.patch.object(
                     orca_l3,
@@ -748,6 +749,72 @@ class TestRunTerminalHudSuite(unittest.TestCase):
         cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
         self.assertEqual(len(cleanup_calls), 1)
         self.assertIn("--keep-logs", cleanup_calls[0])
+
+    def test_mid_run_screen_lock_reports_locked_not_tcc_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            err_log = Path(tmp) / "termvault.err.log"
+            err_log.write_text(
+                "[INFO] [AppModel] TermVault initialized vaultPath=/tmp/fixture.kdbx axTrusted=false\n",
+                encoding="utf-8",
+            )
+            h_block = FakeHarnessRunner(preflight_rc=0, run_dir=tmp)
+            with (
+                mock.patch.object(orca_l3.harness, "_is_screen_locked", return_value=True),
+                mock.patch.object(orca_l3, "_safe_wait_for_banner", return_value=""),
+            ):
+                res_block = orca_l3.run_terminal_hud_suite(
+                    cases=[_sample_hud_cases()[3]],
+                    harness_fn=h_block,
+                    orca_client=FakeOrcaClient(),
+                    allow_locked_defer=False,
+                )
+            self.assertEqual(res_block["status"], "BLOCKED")
+            self.assertEqual(res_block["exit_code"], 4)
+            self.assertIn("locked", res_block["cases"][0]["observation"].lower())
+            self.assertNotIn("TCC", res_block["cases"][0]["observation"])
+
+            h_defer = FakeHarnessRunner(preflight_rc=0, run_dir=tmp)
+            with (
+                mock.patch.object(orca_l3.harness, "_is_screen_locked", return_value=True),
+                mock.patch.object(orca_l3, "_safe_wait_for_banner", return_value=""),
+            ):
+                res_defer = orca_l3.run_terminal_hud_suite(
+                    cases=[_sample_hud_cases()[3]],
+                    harness_fn=h_defer,
+                    orca_client=FakeOrcaClient(),
+                    allow_locked_defer=True,
+                )
+            self.assertEqual(res_defer["status"], "DEFERRED_LOCKED")
+            self.assertEqual(res_defer["exit_code"], 0)
+            self.assertEqual(res_defer["cases"][0]["status"], "DEFERRED_LOCKED")
+
+    def test_direct_ssh_remote_kinit_with_detected_prompt_not_misclassified_as_tcc_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = "[INFO] [AppModel] TermVault initialized vaultPath=/tmp/fixture.kdbx axTrusted=false\n"
+            detected = "[INFO] [PromptWatcher] Detected prompt app=Ghostty tty=/dev/ttys099 key=direct-title|/dev/ttys099|1|kinit\n"
+            (Path(tmp) / "termvault.err.log").write_text(prefix + detected, encoding="utf-8")
+            offsets_dir = Path(tmp) / "case_offsets"
+            offsets_dir.mkdir(parents=True, exist_ok=True)
+            (offsets_dir / "direct_ssh_remote_kinit.json").write_text(
+                json.dumps({"log_offset": len(prefix.encode("utf-8"))}),
+                encoding="utf-8",
+            )
+            h = FakeHarnessRunner(preflight_rc=0, run_dir=tmp)
+            with (
+                mock.patch.object(orca_l3.harness, "_is_screen_locked", return_value=False),
+                mock.patch.object(orca_l3, "_safe_wait_for_banner", return_value=""),
+            ):
+                res = orca_l3.run_terminal_hud_suite(
+                    cases=[_sample_hud_cases()[3]],
+                    harness_fn=h,
+                    orca_client=FakeOrcaClient(),
+                    manage_prod_app=False,
+                )
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(res["cases"][0]["status"], "FAIL")
+        self.assertNotIn("TCC BLOCKED", res["cases"][0]["observation"])
+        self.assertIn("--manage-prod-app", res["cases"][0]["observation"])
 
 
 class TestPrepareAppWindowSession(unittest.TestCase):
