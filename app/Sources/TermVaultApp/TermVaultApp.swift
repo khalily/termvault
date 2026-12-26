@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let isBackground = CommandLine.arguments.contains("--background")
+        let noActivate = CommandLine.arguments.contains("--no-activate")
         if isBackground {
             NSApp.setActivationPolicy(.accessory)
             DispatchQueue.main.async {
@@ -23,9 +24,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let showDock = UserDefaults.standard.object(forKey: "tv.showDockIcon") as? Bool ?? true
             NSApp.setActivationPolicy(showDock ? .regular : .accessory)
             DispatchQueue.main.async {
-                NSApp.activate(ignoringOtherApps: true)
-                for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
-                    window.makeKeyAndOrderFront(nil)
+                if noActivate {
+                    for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
+                        window.orderBack(nil)
+                    }
+                } else {
+                    NSApp.activate(ignoringOtherApps: true)
+                    for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "TermVault" {
+                        window.makeKeyAndOrderFront(nil)
+                    }
                 }
             }
         }
@@ -63,6 +70,42 @@ struct TermVaultApp: App {
                 }
         }
         .defaultSize(width: 980, height: 640)
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("新建终端密码 / TOTP") {
+                    NotificationCenter.default.post(name: .termVaultNewPassword, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!model.canRunMainWindowCommands)
+
+                Button("导入 / 生成 SSH 密钥") {
+                    NotificationCenter.default.post(name: .termVaultNewSSHKey, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!model.canRunMainWindowCommands)
+            }
+            CommandGroup(after: .textEditing) {
+                Button("搜索条目") {
+                    NotificationCenter.default.post(name: .termVaultFocusSearch, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!model.canRunMainWindowCommands)
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") {
+                    NotificationCenter.default.post(name: .termVaultOpenSettings, object: nil)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+                .disabled(!model.canRunMainWindowCommands)
+            }
+            CommandGroup(after: .appSettings) {
+                Button("锁定密码库") {
+                    Task { await model.lockVault() }
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(!model.canLockFromMenu)
+            }
+        }
 
         MenuBarExtra {
             Button("呼出 Quick Access (\(model.quickAccessCombo.displayString))") {

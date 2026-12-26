@@ -27,6 +27,14 @@ public struct PasswordEditorSheet: View {
         !autoTypePresets.contains(where: { $0.sequence == sequence })
     }
 
+    private var autoTypeOptions: [AXPopUpOption<String>] {
+        var items = Self.autoTypePresets.map { AXPopUpOption(title: $0.label, value: $0.sequence) }
+        if Self.shouldShowCustomAutoTypeOption(for: autoTypeSeq) {
+            items.append(AXPopUpOption(title: "自定义", value: autoTypeSeq))
+        }
+        return items
+    }
+
     public init(model: AppModel, existing: EntrySecret?) {
         self.model = model
         self.existing = existing
@@ -38,13 +46,20 @@ public struct PasswordEditorSheet: View {
                 .font(.headline)
 
             Form {
-                TextField("标题（如 跳板机 jump）", text: $title)
-                TextField("用户名", text: $username)
-                HStack {
-                    TextField("密码", text: $password)
-                        .font(.system(.body, design: .monospaced))
-                    Button("随机生成") {
-                        password = PasswordGenerator.generate(length: 24, includeSymbols: true)
+                AXFormTextField("标题（如 跳板机 jump）", text: $title, accessibilityIdentifier: "password-editor-title")
+                AXFormTextField("用户名", text: $username, accessibilityIdentifier: "password-editor-username")
+                LabeledContent("密码") {
+                    HStack {
+                        AXTextField(
+                            "密码",
+                            text: $password,
+                            font: .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+                            accessibilityIdentifier: "password-editor-password",
+                            accessibilityLabel: "密码"
+                        )
+                        Button("随机生成") {
+                            password = PasswordGenerator.generate(length: 24, includeSymbols: true)
+                        }
                     }
                 }
                 let st = PasswordGenerator.strengthScore(password)
@@ -56,24 +71,26 @@ public struct PasswordEditorSheet: View {
                         .foregroundStyle(st.color)
                 }
 
-                TextField("TOTP (otpauth:// 或 Base32 Secret)", text: $totpURI)
-                Picker("注入序列预设", selection: $autoTypeSeq) {
-                    ForEach(Self.autoTypePresets, id: \.sequence) { preset in
-                        Text(preset.label).tag(preset.sequence)
-                    }
-                    if Self.shouldShowCustomAutoTypeOption(for: autoTypeSeq) {
-                        Text("自定义").tag(autoTypeSeq)
-                    }
+                AXFormTextField("TOTP (otpauth:// 或 Base32 Secret)", text: $totpURI, accessibilityIdentifier: "password-editor-totp")
+                LabeledContent("注入序列预设") {
+                    AXPopUpButton(
+                        "注入序列预设",
+                        options: autoTypeOptions,
+                        selection: $autoTypeSeq,
+                        accessibilityIdentifier: "password-editor-autotype-preset"
+                    )
                 }
-                TextField("自定义序列", text: $autoTypeSeq)
-                    .font(.system(.body, design: .monospaced))
-                TextField("主机 URL / 匹配关键词", text: $url)
-                TextField("标签（逗号或分号分隔）", text: $tagsText)
+                AXFormTextField(
+                    "自定义序列",
+                    text: $autoTypeSeq,
+                    font: .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+                    accessibilityIdentifier: "password-editor-autotype-custom"
+                )
+                AXFormTextField("主机 URL / 匹配关键词", text: $url, accessibilityIdentifier: "password-editor-url")
+                AXFormTextField("标签（逗号或分号分隔）", text: $tagsText, accessibilityIdentifier: "password-editor-tags")
                 Toggle("收藏", isOn: $favorite)
-                TextEditor(text: $notes)
+                AXTextEditor(text: $notes, accessibilityLabel: "备注", accessibilityIdentifier: "password-editor-notes")
                     .frame(height: 60)
-                    .border(Color.secondary.opacity(0.2))
-                    .accessibilityLabel("备注")
             }
             .formStyle(.grouped)
 
@@ -153,6 +170,12 @@ public struct SSHKeyEditorSheet: View {
     @State private var favorite = false
     @State private var errorMessage: String?
 
+    public static let keyTypeOptions: [AXPopUpOption<String>] = [
+        AXPopUpOption(title: "Ed25519（推荐）", value: "ed25519"),
+        AXPopUpOption(title: "RSA 4096", value: "rsa-4096"),
+        AXPopUpOption(title: "RSA 2048", value: "rsa-2048")
+    ]
+
     public init(model: AppModel, existing: EntrySecret?) {
         self.model = model
         self.existing = existing
@@ -172,27 +195,39 @@ public struct SSHKeyEditorSheet: View {
             }
 
             Form {
-                TextField("标题（如 ecs-prod）", text: $title)
-                TextField("用户名", text: $username)
-                TextField("主机 URL（如 ssh://ecs）", text: $url)
+                AXFormTextField("标题（如 ecs-prod）", text: $title, accessibilityIdentifier: "ssh-editor-title")
+                AXFormTextField("用户名", text: $username, accessibilityIdentifier: "ssh-editor-username")
+                AXFormTextField("主机 URL（如 ssh://ecs）", text: $url, accessibilityIdentifier: "ssh-editor-url")
                 SecureField("私钥口令（可留空）", text: $passphrase)
 
                 if existing == nil && mode == 1 {
-                    Picker("算法", selection: $keyType) {
-                        Text("Ed25519（推荐）").tag("ed25519")
-                        Text("RSA 4096").tag("rsa-4096")
-                        Text("RSA 2048").tag("rsa-2048")
+                    LabeledContent("算法") {
+                        AXPopUpButton(
+                            "算法",
+                            options: Self.keyTypeOptions,
+                            selection: $keyType,
+                            accessibilityIdentifier: "ssh-editor-key-type"
+                        )
                     }
                 } else {
-                    HStack {
-                        TextField("附件名（留空自动生成）", text: $attachmentName)
-                        Button("从文件导入…") { pickPEMFile() }
+                    LabeledContent("附件名（留空自动生成）") {
+                        HStack {
+                            AXTextField(
+                                "附件名（留空自动生成）",
+                                text: $attachmentName,
+                                accessibilityIdentifier: "ssh-editor-attachment",
+                                accessibilityLabel: "附件名（留空自动生成）"
+                            )
+                            Button("从文件导入…") { pickPEMFile() }
+                        }
                     }
-                    TextEditor(text: $privateKeyPEM)
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(height: 84)
-                        .border(Color.secondary.opacity(0.2))
-                        .accessibilityLabel("私钥 PEM 内容")
+                    AXTextEditor(
+                        text: $privateKeyPEM,
+                        font: .monospacedSystemFont(ofSize: 11, weight: .regular),
+                        accessibilityLabel: "私钥 PEM 内容",
+                        accessibilityIdentifier: "ssh-editor-pem"
+                    )
+                    .frame(height: 84)
                 }
 
                 Toggle("解锁数据库时自动加载到 SSH Agent", isOn: $addAtOpen)

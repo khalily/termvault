@@ -1,4 +1,13 @@
+import AppKit
 import SwiftUI
+
+public extension Notification.Name {
+    static let termVaultNewPassword = Notification.Name("\(TermVaultIdentifiers.defaultBundleID).command.newPassword")
+    static let termVaultNewSSHKey = Notification.Name("\(TermVaultIdentifiers.defaultBundleID).command.newSSHKey")
+    static let termVaultFocusSearch = Notification.Name("\(TermVaultIdentifiers.defaultBundleID).command.focusSearch")
+    static let termVaultOpenSettings = Notification.Name("\(TermVaultIdentifiers.defaultBundleID).command.openSettings")
+    static let termVaultLockVault = Notification.Name("\(TermVaultIdentifiers.defaultBundleID).command.lockVault")
+}
 
 public struct MainVaultView: View {
     @ObservedObject var model: AppModel
@@ -6,6 +15,8 @@ public struct MainVaultView: View {
     @State private var showNewSSHSheet = false
     @State private var showSettingsSheet = false
     @State private var isEditing = false
+    @State private var searchFocusRequestID = 0
+    @State private var shortcutMonitor: Any?
 
     public static func passwordRevealAccessibilityLabel(revealed: Bool) -> String {
         revealed ? "隐藏密码" : "显示密码"
@@ -13,6 +24,14 @@ public struct MainVaultView: View {
 
     public init(model: AppModel) {
         self.model = model
+    }
+
+    private var isAnySheetOpen: Bool {
+        showNewPasswordSheet || showNewSSHSheet || showSettingsSheet || isEditing
+    }
+
+    private var canDispatchMainShortcuts: Bool {
+        model.isUnlocked && !isAnySheetOpen && !model.isQuickAccessVisible && model.activeSSHAuth == nil
     }
 
     public var body: some View {
@@ -28,6 +47,14 @@ public struct MainVaultView: View {
                     detailColumn
                 }
                 .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        AXSearchField(
+                            text: $model.searchText,
+                            prompt: "搜索标题、用户名、主机…",
+                            focusRequestID: searchFocusRequestID
+                        )
+                        .frame(width: 220)
+                    }
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
                             Task { await model.toggleQuickAccessHUD() }
@@ -48,9 +75,20 @@ public struct MainVaultView: View {
                                 Label("导入 / 生成 SSH 密钥", systemImage: "key.horizontal.fill")
                             }
                         } label: {
-                            Label("新建", systemImage: "plus")
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .accessibilityHidden(true)
+                                Text("新建")
+                            }
                         }
                         .accessibilityLabel("新建")
+                        .accessibilityIdentifier("toolbar-new-menu")
+                        .accessibilityAction(named: "新建终端密码 / TOTP") {
+                            showNewPasswordSheet = true
+                        }
+                        .accessibilityAction(named: "导入 / 生成 SSH 密钥") {
+                            showNewSSHSheet = true
+                        }
 
                         Button {
                             showSettingsSheet = true
@@ -105,8 +143,79 @@ public struct MainVaultView: View {
             }
         }
         .frame(minWidth: 880, minHeight: 560)
-        .onAppear { model.isMainWindowVisible = true }
-        .onDisappear { model.isMainWindowVisible = false }
+        .onAppear {
+            model.isMainWindowVisible = true
+            model.isMainSheetOpen = isAnySheetOpen
+            installShortcutMonitor()
+        }
+        .onDisappear {
+            model.isMainWindowVisible = false
+            model.isMainSheetOpen = false
+            removeShortcutMonitor()
+        }
+        .onChange(of: isAnySheetOpen) { _, open in
+            model.isMainSheetOpen = open
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termVaultNewPassword)) { _ in
+            guard canDispatchMainShortcuts else { return }
+            showNewPasswordSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termVaultNewSSHKey)) { _ in
+            guard canDispatchMainShortcuts else { return }
+            showNewSSHSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termVaultFocusSearch)) { _ in
+            guard canDispatchMainShortcuts else { return }
+            searchFocusRequestID &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termVaultOpenSettings)) { _ in
+            guard canDispatchMainShortcuts else { return }
+            showSettingsSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termVaultLockVault)) { _ in
+            guard canDispatchMainShortcuts else { return }
+            Task { await model.lockVault() }
+        }
+    }
+
+    private func installShortcutMonitor() {
+        removeShortcutMonitor()
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard canDispatchMainShortcuts else { return event }
+            if let win = event.window, (win.sheetParent != nil || win.level != .normal) {
+                return event
+            }
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            guard let ch = event.charactersIgnoringModifiers?.lowercased() else { return event }
+            if ch == "n" && flags == [.command] {
+                showNewPasswordSheet = true
+                return nil
+            }
+            if ch == "n" && flags == [.command, .shift] {
+                showNewSSHSheet = true
+                return nil
+            }
+            if ch == "f" && flags == [.command] {
+                searchFocusRequestID &+= 1
+                return nil
+            }
+            if ch == "," && flags == [.command] {
+                showSettingsSheet = true
+                return nil
+            }
+            if ch == "l" && flags == [.command] {
+                Task { await model.lockVault() }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeShortcutMonitor() {
+        if let m = shortcutMonitor {
+            NSEvent.removeMonitor(m)
+            shortcutMonitor = nil
+        }
     }
 
     private var sidebar: some View {
@@ -204,7 +313,6 @@ public struct MainVaultView: View {
                         .tag(entry.uuid)
                 }
             }
-            .searchable(text: $model.searchText, placement: .toolbar, prompt: "搜索标题、用户名、主机…")
         }
     }
 

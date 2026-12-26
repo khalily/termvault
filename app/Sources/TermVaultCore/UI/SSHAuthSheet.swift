@@ -8,6 +8,9 @@ private final class SSHAuthPanel: NSPanel {
 
 @MainActor
 public final class SSHAuthPanelController {
+    public static let panelTitle = "SSH 签名授权请求"
+    public static let panelAccessibilityIdentifier = "termvault.ssh-auth-panel"
+
     private let model: AppModel
     private let parker = BackgroundWindowParker()
     private var panel: SSHAuthPanel?
@@ -36,6 +39,11 @@ public final class SSHAuthPanelController {
                 backing: .buffered,
                 defer: false
             )
+            p.title = Self.panelTitle
+            p.setAccessibilityTitle(Self.panelTitle)
+            p.setAccessibilityIdentifier(Self.panelAccessibilityIdentifier)
+            p.setAccessibilityRole(.window)
+            p.setAccessibilitySubrole(.dialog)
             p.level = .modalPanel
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.backgroundColor = .clear
@@ -45,7 +53,7 @@ public final class SSHAuthPanelController {
             p.contentView = hosting
             panel = p
         }
-        if let p = panel, let screen = NSScreen.main {
+        if let p = panel, let screen = NSScreen.main ?? NSScreen.screens.first {
             let sf = screen.visibleFrame
             p.setFrameOrigin(NSPoint(x: sf.midX - p.frame.width / 2, y: sf.midY - p.frame.height / 2 + 80))
             parker.parkIfNeeded(

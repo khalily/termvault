@@ -2,7 +2,7 @@ import Carbon
 import Foundation
 import os.log
 
-public struct HotKeyCombo: Codable, Equatable, Sendable {
+public struct HotKeyCombo: Codable, Equatable, Hashable, Sendable {
     public let keyCode: UInt32
     public let modifiers: UInt32 // Carbon modifier flags (cmdKey, optionKey, controlKey, shiftKey)
 

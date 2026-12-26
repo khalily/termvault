@@ -132,6 +132,9 @@ private final class FloatingHUDPanel: NSPanel {
 
 @MainActor
 public final class QuickAccessPanelController {
+    public static let panelTitle = "Quick Access"
+    public static let panelAccessibilityIdentifier = "termvault.quick-access-hud"
+
     private let model: AppModel
     private let parker = BackgroundWindowParker()
     private var panel: FloatingHUDPanel?
@@ -167,6 +170,11 @@ public final class QuickAccessPanelController {
                 backing: .buffered,
                 defer: false
             )
+            p.title = Self.panelTitle
+            p.setAccessibilityTitle(Self.panelTitle)
+            p.setAccessibilityIdentifier(Self.panelAccessibilityIdentifier)
+            p.setAccessibilityRole(.window)
+            p.setAccessibilitySubrole(.floatingWindow)
             p.isFloatingPanel = true
             p.level = .floating
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]

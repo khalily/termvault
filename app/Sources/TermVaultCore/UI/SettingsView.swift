@@ -7,6 +7,34 @@ public struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var accessibilityTrusted: Bool = TerminalAccessibilityReader.isTrusted()
 
+    public static let autoLockOptions: [AXPopUpOption<Int>] = [
+        AXPopUpOption(title: "5 分钟", value: 5),
+        AXPopUpOption(title: "15 分钟", value: 15),
+        AXPopUpOption(title: "30 分钟", value: 30),
+        AXPopUpOption(title: "60 分钟", value: 60),
+        AXPopUpOption(title: "永不（仅锁屏/休眠）", value: 0)
+    ]
+
+    public static let quickAccessPresets: [(label: String, combo: HotKeyCombo)] = [
+        ("⌥⌘\\（默认）", .defaultQuickAccess),
+        ("⌥⌘Space", HotKeyCombo(keyCode: UInt32(kVK_Space), modifiers: UInt32(cmdKey | optionKey))),
+        ("⌥⌘K", HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey | optionKey))),
+        ("⌃⌥P", HotKeyCombo(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey)))
+    ]
+
+    public static let sshPolicyOptions: [AXPopUpOption<String>] = [
+        AXPopUpOption(title: "解锁会话内免重复确认", value: "session"),
+        AXPopUpOption(title: "每次签名都弹出 Touch ID 确认", value: "always")
+    ]
+
+    private var quickAccessPresetOptions: [AXPopUpOption<HotKeyCombo>] {
+        var items = Self.quickAccessPresets.map { AXPopUpOption(title: $0.label, value: $0.combo) }
+        if !items.contains(where: { $0.value == model.quickAccessCombo }) {
+            items.append(AXPopUpOption(title: "自定义（\(model.quickAccessCombo.displayString)）", value: model.quickAccessCombo))
+        }
+        return items
+    }
+
     public init(model: AppModel) {
         self.model = model
     }
@@ -35,15 +63,16 @@ public struct SettingsView: View {
                         }
                     }
 
-                    Picker("自动锁定超时", selection: Binding(
-                        get: { model.autoLockMinutes },
-                        set: { model.updateAutoLockMinutes($0) }
-                    )) {
-                        Text("5 分钟").tag(5)
-                        Text("15 分钟").tag(15)
-                        Text("30 分钟").tag(30)
-                        Text("60 分钟").tag(60)
-                        Text("永不（仅锁屏/休眠）").tag(0)
+                    LabeledContent("自动锁定超时") {
+                        AXPopUpButton(
+                            "自动锁定超时",
+                            options: Self.autoLockOptions,
+                            selection: Binding(
+                                get: { model.autoLockMinutes },
+                                set: { model.updateAutoLockMinutes($0) }
+                            ),
+                            accessibilityIdentifier: "settings-auto-lock"
+                        )
                     }
                 }
 
@@ -52,20 +81,16 @@ public struct SettingsView: View {
                         Text("当前热键：\(model.quickAccessCombo.displayString)")
                             .font(.system(.body, design: .monospaced))
                         Spacer()
-                        Menu("更换预设") {
-                            Button("⌥⌘\\（默认）") {
-                                model.updateQuickAccessHotKey(.defaultQuickAccess)
-                            }
-                            Button("⌥⌘Space") {
-                                model.updateQuickAccessHotKey(HotKeyCombo(keyCode: UInt32(kVK_Space), modifiers: UInt32(cmdKey | optionKey)))
-                            }
-                            Button("⌥⌘K") {
-                                model.updateQuickAccessHotKey(HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(cmdKey | optionKey)))
-                            }
-                            Button("⌃⌥P") {
-                                model.updateQuickAccessHotKey(HotKeyCombo(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey)))
-                            }
-                        }
+                        AXPopUpButton(
+                            "更换预设",
+                            options: quickAccessPresetOptions,
+                            selection: Binding(
+                                get: { model.quickAccessCombo },
+                                set: { model.updateQuickAccessHotKey($0) }
+                            ),
+                            accessibilityIdentifier: "settings-hotkey-preset"
+                        )
+                        .frame(width: 170)
                     }
                     Toggle("检测到 Ghostty 密码输入（kinit / sudo / 跳板机）时自动弹出", isOn: Binding(
                         get: { model.autoPopOnPasswordPrompt },
@@ -98,12 +123,16 @@ public struct SettingsView: View {
                 }
 
                 Section("SSH Agent") {
-                    Picker("签名授权策略", selection: Binding(
-                        get: { model.sshPolicy },
-                        set: { model.updateSSHPolicy($0) }
-                    )) {
-                        Text("解锁会话内免重复确认").tag("session")
-                        Text("每次签名都弹出 Touch ID 确认").tag("always")
+                    LabeledContent("签名授权策略") {
+                        AXPopUpButton(
+                            "签名授权策略",
+                            options: Self.sshPolicyOptions,
+                            selection: Binding(
+                                get: { model.sshPolicy },
+                                set: { model.updateSSHPolicy($0) }
+                            ),
+                            accessibilityIdentifier: "settings-ssh-policy"
+                        )
                     }
                     HStack {
                         Text("Socket")

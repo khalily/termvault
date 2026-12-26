@@ -72,6 +72,7 @@ public final class AppModel: ObservableObject {
     @Published public var totpTick: Int = 0
     @Published public var isQuickAccessVisible: Bool = false
     @Published public var isMainWindowVisible: Bool = false
+    @Published public var isMainSheetOpen: Bool = false
     @Published public var hudSessionID: UUID = UUID()
 
     private var activePromptKey: String?
@@ -88,6 +89,12 @@ public final class AppModel: ObservableObject {
     private var toastClearTask: Task<Void, Never>?
 
     public var isUnlocked: Bool { status?.unlocked ?? false }
+    public var canRunMainWindowCommands: Bool {
+        isUnlocked && isMainWindowVisible && !isMainSheetOpen && !isQuickAccessVisible && activeSSHAuth == nil
+    }
+    public var canLockFromMenu: Bool {
+        isUnlocked && activeSSHAuth == nil
+    }
     public var touchIDConfigured: Bool { bioStore.isConfigured }
     public var touchIDTier: BiometricTier { bioStore.activeTier }
 
@@ -908,6 +915,7 @@ public final class AppModel: ObservableObject {
         return await withCheckedContinuation { cont in
             self.sshAuthContinuation = cont
             self.activeSSHAuth = req
+            TVLog.info("AppModel", "SSH authorization sheet requested locked=\(req.vaultLocked)")
             self.sshAuthController?.show()
             if self.bioStore.isConfigured {
                 Task { @MainActor in
