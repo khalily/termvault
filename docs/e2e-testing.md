@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | **L1 单元门禁** | `make check` | Go / Swift / shell | CI 必跑。覆盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`（含 `tv-e2e-fixture`）与 `swift test`（含 `TTYInspector` UTF-8 回归、隔离环境变量与 `UIHelpersTests`）。 |
 | **L2 无头回环集成** | `make test-e2e-headless` | macOS Heimdal `kdc`/`kadmin`、Go、Python 3 | 零 GUI、零 TCC。自动在临时目录生成合成 KDBX 4.0（含 `kinit`、`ecs`、TOTP 条目 `bastion-totp`、Ed25519 SSH 密钥 `deploy-ed25519` 与回收站条目 `archived-host`）、启动动态端口回环 KDC 与 Go SSH Server、通过 PTY 验证真实 `kinit` / `ssh` / `direct_ssh_remote_kinit` 密码认证，并用 `vaultcore` JSON-RPC 校验解锁、注入计划、TOTP 生成、SSH 公钥与回收站隔离。 |
-| **L3 桌面真机 E2E** | [`e2e/CODEX_TEST_PROMPT.md`](../e2e/CODEX_TEST_PROMPT.md) + `e2e/harness.py` | 解锁状态的 macOS 会话、Ghostty 1.4、`tmux`、T3 Code 委托 Codex（`cua_repl`） | 双套件隔离执行：**`app_window`（12 条 `cua_window` 用例）** 覆盖主窗口全部功能与子弹窗；**`terminal_hud`（5 条 `cua_required` + 1 条 `cua_optional` 用例）** 覆盖后台密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出、防明文误输以及直连 SSH 远端 `kinit` 提示识别。 |
+| **L3 桌面真机 E2E** | [`e2e/ORCA_L3_PROTOCOL.md`](../e2e/ORCA_L3_PROTOCOL.md) + `e2e/orca_l3.py`（默认，兼容回退 [`e2e/CODEX_TEST_PROMPT.md`](../e2e/CODEX_TEST_PROMPT.md)） | 解锁状态的 macOS 会话、Ghostty 1.4、`tmux`、Orca `orca computer`（后台无打扰，零焦点抢占） | 双套件隔离执行：**`app_window`（12 条 `cua_window` 用例）** 覆盖主窗口全部功能与子弹窗；**`terminal_hud`（5 条 `cua_required` + 1 条 `cua_optional` 用例）** 覆盖后台密码框自动弹窗、直写注入、后台主窗口打开时不随悬浮 HUD 弹出、防明文误输以及直连 SSH 远端 `kinit` 提示识别。 |
 
 ## 6 层安全隔离机制
 
@@ -45,9 +45,13 @@ make check
 # L2 无头回环集成测试
 make test-e2e-headless
 
-# L3 预检与改动套件智能路由
+# L3 预检、套件路由与 Orca 后台无打扰执行
 make e2e-preflight
 make e2e-select-suite
+make e2e-orca-check
+make e2e-orca-dryrun
+make e2e-orca-hud
+make e2e-orca-auto
 
 # 检查 macOS 会话是否解锁（退出码 4 表示锁屏）
 python3 -B e2e/harness.py check-screen

@@ -17,6 +17,7 @@
 - 新增 E2E 秒级预检、智能套件路由与单元测试（`e2e/harness.py` `preflight` / `select-suite`、`e2e/test_harness_utils.py` 与 `Makefile` `e2e-preflight` / `e2e-select-suite` / `test-e2e-unit`），统一改用 `python3 -B` 消除 `__pycache__`。
 - 新增脱敏运行时诊断脚本（`scripts/diag-runtime.sh` / `make diag-runtime`）、Worktree 初始化脚本（`scripts/worktree-setup.sh`）与项目级 Skill（`.agents/skills/tv-e2e/SKILL.md`），并在 `AGENTS.md` / `SECURITY.md` 补全 macOS 运行时排障铁律、可选 Accessibility 只读边界及当轮/合并前 L3 自动路由门禁。
 - 新增直连 Ghostty（非 `tmux`）远端 SSH `kinit` 回归用例 `direct_ssh_remote_kinit`（扩展 `core/cmd/tv-e2e-fixture` 支持公钥登录 PTY 远端密码提示模拟，接入 L2 无头探针、L3 `terminal_hud` 必测用例、`expect_banner_contains_any` / `log_must_contain_any` 断言与 `*.pub` 清理）。
+- 新增 Orca 后台无打扰 L3 E2E 执行器（`e2e/orca_l3.py`、`e2e/test_orca_l3.py`、`e2e/ORCA_L3_PROTOCOL.md`、`orca.yaml` 与 `Makefile` `e2e-orca-*` 目标），移除 `AGENTS.md` 中的同步 `ask_question` L3 确认弹窗门禁，改为未锁屏直接后台静默执行、锁屏记为 `L3_DEFERRED_LOCKED`。
 
 ### 修复
 

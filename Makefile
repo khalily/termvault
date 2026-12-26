@@ -4,7 +4,7 @@ CORE_DIR := $(ROOT_DIR)/core
 APP_DIR := $(ROOT_DIR)/app
 BUILD_DIR := $(ROOT_DIR)/build
 
-.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-unit test-e2e-headless e2e-preflight e2e-select-suite e2e-prepare e2e-cleanup diag-runtime fmt lint check setup-hooks install clean
+.PHONY: all build build-core build-app build-e2e-fixture test test-core test-app test-e2e-unit test-e2e-headless e2e-preflight e2e-select-suite e2e-prepare e2e-cleanup e2e-orca-check e2e-orca-auto e2e-orca-hud e2e-orca-dryrun diag-runtime fmt lint check setup-hooks install clean
 
 all: build
 
@@ -49,6 +49,18 @@ e2e-preflight:
 
 e2e-select-suite:
 	python3 -B "$(ROOT_DIR)/e2e/harness.py" select-suite
+
+e2e-orca-check:
+	python3 -B "$(ROOT_DIR)/e2e/orca_l3.py" check-env
+
+e2e-orca-dryrun:
+	python3 -B "$(ROOT_DIR)/e2e/orca_l3.py" run --suite auto --dry-run
+
+e2e-orca-hud:
+	python3 -B "$(ROOT_DIR)/e2e/orca_l3.py" run --suite terminal_hud --allow-locked-defer
+
+e2e-orca-auto:
+	python3 -B "$(ROOT_DIR)/e2e/orca_l3.py" run --suite auto --allow-locked-defer
 
 e2e-prepare:
 	python3 -B "$(ROOT_DIR)/e2e/harness.py" prepare

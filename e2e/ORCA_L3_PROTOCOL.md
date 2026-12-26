@@ -1,0 +1,55 @@
+# TermVault Orca 后台 L3 E2E 执行协议
+
+本协议是 TermVault 在 **Orca** 环境下的默认桌面端到端（L3）执行规范，使用后台无打扰的 `orca computer` 驱动隔离版 **`TermVault E2E`**（`io.termvault.app.e2e`），不抢占用户前台窗口、键盘焦点或鼠标指针。
+
+> 非 Orca 环境回退通道：[`e2e/CODEX_TEST_PROMPT.md`](CODEX_TEST_PROMPT.md)。
+
+## 6 层安全护栏（与 Codex 协议完全一致）
+
+1. **只操作隔离测试应用**：`orca computer` 的 `--app` 仅允许 **`io.termvault.app.e2e`**；严禁操作正式版 `io.termvault.app`、Ghostty 或 Finder。
+2. **严禁抢夺前台焦点**：全程禁止传递 `--restore-window`；若某操作返回 `background_unavailable` 或需要前台，停止并上报，绝不自行切换前台。
+3. **禁止触发外部系统弹窗**：严禁点击「在 Finder 中显示」、「打开备份目录」、「从文件导入…」、「选择密钥文件 (.keyx)」、「为当前已解锁库启用 Touch ID」、「使用 Touch ID 解锁」。
+4. **敏感凭据仅走 `stdin` 或隐匿剪贴板**：文本写入优先使用 `set-value --value-stdin` / `type-text --text-stdin` 或 `python3 -B e2e/harness.py stage-clipboard --run-dir "$RUN_DIR" --kind <master|ephemeral_ssh_key>` + `hotkey --key CmdOrCtrl+V`，严禁经由 `argv` 或报告明文输出。
+5. **回车前必须核对弹窗目标**：终端 HUD 正向用例发送 `press-key --key Return` 前，先核验横幅文案与首位条目与 `e2e/cases/catalog.json` 一致；不一致则立即中止并保留脱敏日志。
+6. **结束必清理**：通过时运行 `cleanup --run-dir "$RUN_DIR"`；失败或中断时运行 `cleanup --run-dir "$RUN_DIR" --keep-logs`。
+
+## Run B：`terminal_hud` 后台一键执行（默认确定性脚本）
+
+直接运行（零 LLM 消耗、零弹窗打断）：
+
+```bash
+make e2e-orca-hud
+```
+
+或允许锁屏静默延后（用于开发内循环）：
+
+```bash
+python3 -B e2e/orca_l3.py run --suite terminal_hud --allow-locked-defer
+```
+
+如直连 Ghostty 用例（`direct_ssh_remote_kinit`）需临时避让正式版 `io.termvault.app`，显式添加 `--manage-prod-app`（脚本会在 `finally` 中无条件 `launchctl bootstrap` 恢复）。
+
+## Run A：`app_window` 后台 Agent 驱动执行（12 条）
+
+1. 启动隔离主窗口会话：
+   ```bash
+   python3 -B e2e/orca_l3.py run --suite app_window --allow-locked-defer
+   ```
+   - 若返回 `L3_STATUS=DEFERRED_LOCKED`：记录延后状态，不阻塞当前开发迭代。
+   - 若返回 `L3_STATUS=SESSION_READY`：读取输出中的 `run_dir`。
+2. 按 `e2e/cases/catalog.json` 顺序对全部 `suite == "app_window"` 用例循环执行：
+   - 触发：`python3 -B e2e/harness.py trigger --run-dir "$RUN_DIR" --case "<case_id>"`
+   - 交互：使用后台 `orca computer`（`get-app-state --no-screenshot`、`wait --text`、`click --element-index`、`set-value --value-stdin`、`type-text --element-index --text-stdin`、`press-key`、`hotkey --key CmdOrCtrl+V`）逐步完成 `cua.steps`（解锁前先取消勾选「启用 Touch ID 快速解锁（重启后依然有效）」）。
+   - 校验：`python3 -B e2e/harness.py verify --run-dir "$RUN_DIR" --case "<case_id>"`
+3. 清理：全部通过执行 `cleanup --run-dir "$RUN_DIR"`，有失败执行 `cleanup --run-dir "$RUN_DIR" --keep-logs`。
+
+## 状态码约定
+
+| 状态 | 退出码 | 含义 |
+| --- | :---: | --- |
+| `PASS` | `0` | 全部用例通过并已清理沙盒 |
+| `SKIPPED_NONE` | `0` | 改动未触及 UI/终端/E2E 运行时路径 |
+| `DEFERRED_LOCKED` | `0` | 加了 `--allow-locked-defer` 且当前锁屏，已静默延后 |
+| `SESSION_READY` | `0` | `app_window` 沙盒就绪，等待后台 `orca computer` 驱动 |
+| `FAIL` | `1` | 断言或环境校验失败（已保留脱敏日志） |
+| `BLOCKED` | `3` / `4` / `5` | 缺 Ghostty Automation（3）、锁屏且未允许延后（4）、不支持后台输入（5） |
