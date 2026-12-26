@@ -15,16 +15,16 @@
 
 ## Run B：`terminal_hud` 后台一键执行（默认确定性脚本）
 
-直接运行（零 LLM 消耗、零弹窗打断）：
+开发内循环默认命令（含 `--allow-locked-defer`，锁屏时静默延后、零 LLM 消耗、零弹窗打断）：
 
 ```bash
 make e2e-orca-hud
 ```
 
-或允许锁屏静默延后（用于开发内循环）：
+合并 / 发版严格门禁（不加 `--allow-locked-defer`，锁屏时返回退出码 `4`）：
 
 ```bash
-python3 -B e2e/orca_l3.py run --suite terminal_hud --allow-locked-defer
+python3 -B e2e/orca_l3.py run --suite terminal_hud
 ```
 
 如直连 Ghostty 用例（`direct_ssh_remote_kinit`）需临时避让正式版 `io.termvault.app`，显式添加 `--manage-prod-app`（脚本会在 `finally` 中无条件 `launchctl bootstrap` 恢复）。

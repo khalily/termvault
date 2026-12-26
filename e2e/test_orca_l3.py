@@ -91,16 +91,27 @@ class TestOrcaComputerClientGuardrails(unittest.TestCase):
 
         set_cmd, set_input = calls[3]
         self.assertIn("--value-stdin", set_cmd)
+        self.assertIn("--no-screenshot", set_cmd)
         self.assertNotIn("synthetic-secret-value", " ".join(set_cmd))
         self.assertEqual(set_input, "synthetic-secret-value")
 
         type_cmd, type_input = calls[4]
         self.assertIn("--text-stdin", type_cmd)
+        self.assertIn("--no-screenshot", type_cmd)
         self.assertNotIn("typed-secret-value", " ".join(type_cmd))
         self.assertEqual(type_input, "typed-secret-value")
 
         press_cmd, _ = calls[2]
         self.assertIn("--no-screenshot", press_cmd)
+
+    def test_run_json_rejects_restore_window_prefix_and_bad_app_arg(self) -> None:
+        client = orca_l3.OrcaComputerClient(orca_bin="/usr/bin/orca")
+        with self.assertRaises(ValueError):
+            client._run_json(["press-key", "--app", orca_l3.E2E_BUNDLE_ID, "--restore-window=true"])
+        with self.assertRaises(ValueError):
+            client._run_json(["get-app-state", "--app", "io.termvault.app"])
+        with self.assertRaises(ValueError):
+            client._run_json(["get-app-state", "--app=com.mitchellh.ghostty"])
 
     def test_structured_json_error_raises_orca_computer_error(self) -> None:
         err_payload = {
@@ -248,17 +259,23 @@ class FakeOrcaClient:
     def __init__(
         self,
         tree_by_call: list[str] | None = None,
-        press_key_exc: Exception | None = None,
+        press_key_exc: BaseException | None = None,
         get_state_effects: list[object] | None = None,
         timeline: list[str] | None = None,
+        caps_result: dict | BaseException | None = None,
     ) -> None:
         self.tree_by_call = list(tree_by_call or [])
         self.press_key_exc = press_key_exc
         self.get_state_effects = list(get_state_effects) if get_state_effects is not None else None
         self.timeline = timeline if timeline is not None else []
+        self.caps_result = caps_result
         self.actions: list[tuple[str, str]] = []
 
     def capabilities(self) -> dict:
+        if isinstance(self.caps_result, BaseException):
+            raise self.caps_result
+        if self.caps_result is not None:
+            return self.caps_result
         return {"supports": {"input": {"background": True}}}
 
     def wait_text(self, text: str, timeout_ms: int = 10000) -> dict:
@@ -486,9 +503,155 @@ class TestRunTerminalHudSuite(unittest.TestCase):
         )
         self.assertEqual(res["status"], "FAIL")
         self.assertEqual(res["exit_code"], 1)
+        self.assertIn("background_unavailable", res["cases"][0]["observation"])
         self.assertFalse(any(c[0] == "verify" for c in h.calls))
         cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
+        self.assertEqual(len(cleanup_calls), 1)
         self.assertIn("--keep-logs", cleanup_calls[0])
+
+    def test_capabilities_unavailable_blocks_before_prepare(self) -> None:
+        for bad_caps in (
+            {"supports": {"input": {"background": False}}},
+            {"supports": None},
+            orca_l3.OrcaComputerError("denied", command="capabilities", code="runtime_access_denied"),
+        ):
+            with self.subTest(bad_caps=bad_caps):
+                h = FakeHarnessRunner(preflight_rc=0)
+                client = FakeOrcaClient(caps_result=bad_caps)
+                res = orca_l3.run_terminal_hud_suite(
+                    cases=_sample_hud_cases()[:1],
+                    harness_fn=h,
+                    orca_client=client,
+                )
+                self.assertEqual(res["status"], "BLOCKED")
+                self.assertEqual(res["exit_code"], 5)
+                self.assertFalse(any(c[0] == "prepare" for c in h.calls))
+
+    def test_cleanup_runs_before_resume_and_both_are_isolated(self) -> None:
+        order: list[str] = []
+
+        def fake_harness(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+            cmd = args[0]
+            order.append(f"harness:{cmd}")
+            if cmd == "preflight":
+                return subprocess.CompletedProcess(args, 0, stdout="PREFLIGHT_OK=true\n", stderr="")
+            if cmd == "prepare":
+                return subprocess.CompletedProcess(args, 0, stdout="RUN_DIR=/tmp/tv-e2e.order\n", stderr="")
+            if cmd in ("probe", "launch-app", "trigger", "verify", "cleanup"):
+                return subprocess.CompletedProcess(args, 0, stdout="OK=true\n", stderr="")
+            raise AssertionError(cmd)
+
+        def fake_pause() -> tuple[bool, str]:
+            order.append("pause")
+            return True, "paused"
+
+        def fake_resume() -> tuple[bool, str]:
+            order.append("resume")
+            return True, "resumed"
+
+        client = FakeOrcaClient(
+            tree_by_call=["window Quick Access\n  text 远端会话 Raw 模式\n  row kinit alice\n"]
+        )
+        with (
+            mock.patch.object(orca_l3, "_pause_prod_app", side_effect=fake_pause),
+            mock.patch.object(orca_l3, "_resume_prod_app", side_effect=fake_resume),
+        ):
+            res = orca_l3.run_terminal_hud_suite(
+                cases=[_sample_hud_cases()[3]],
+                harness_fn=fake_harness,
+                orca_client=client,
+                manage_prod_app=True,
+            )
+        self.assertEqual(res["status"], "PASS")
+        self.assertLess(order.index("harness:cleanup"), order.index("resume"))
+
+        # Even when cleanup raises, resume still executes.
+        order.clear()
+
+        def failing_cleanup_harness(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+            if args[0] == "cleanup":
+                order.append("harness:cleanup-raise")
+                raise RuntimeError("cleanup boom")
+            return fake_harness(args, timeout=timeout)
+
+        with (
+            mock.patch.object(orca_l3, "_pause_prod_app", side_effect=fake_pause),
+            mock.patch.object(orca_l3, "_resume_prod_app", side_effect=fake_resume),
+        ):
+            res2 = orca_l3.run_terminal_hud_suite(
+                cases=[_sample_hud_cases()[3]],
+                harness_fn=failing_cleanup_harness,
+                orca_client=FakeOrcaClient(
+                    tree_by_call=["window Quick Access\n  text 远端会话 Raw 模式\n  row kinit alice\n"]
+                ),
+                manage_prod_app=True,
+            )
+        self.assertIn("resume", order)
+        self.assertTrue(any("cleanup" in n for n in res2["notes"]))
+
+        # Even when resume raises, cleanup already ran and note is recorded.
+        order.clear()
+
+        def failing_resume() -> tuple[bool, str]:
+            order.append("resume-raise")
+            raise OSError("launchctl boom")
+
+        with (
+            mock.patch.object(orca_l3, "_pause_prod_app", side_effect=fake_pause),
+            mock.patch.object(orca_l3, "_resume_prod_app", side_effect=failing_resume),
+        ):
+            res3 = orca_l3.run_terminal_hud_suite(
+                cases=[_sample_hud_cases()[3]],
+                harness_fn=fake_harness,
+                orca_client=FakeOrcaClient(
+                    tree_by_call=["window Quick Access\n  text 远端会话 Raw 模式\n  row kinit alice\n"]
+                ),
+                manage_prod_app=True,
+            )
+        self.assertLess(order.index("harness:cleanup"), order.index("resume-raise"))
+        self.assertTrue(any("resume" in n for n in res3["notes"]))
+
+    def test_keyboard_interrupt_keeps_logs_and_resumes_prod_app(self) -> None:
+        calls: list[list[str]] = []
+        resumed = False
+
+        def fake_harness(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+            calls.append(list(args))
+            cmd = args[0]
+            if cmd == "preflight":
+                return subprocess.CompletedProcess(args, 0, stdout="PREFLIGHT_OK=true\n", stderr="")
+            if cmd == "prepare":
+                return subprocess.CompletedProcess(args, 0, stdout="RUN_DIR=/tmp/tv-e2e.kb\n", stderr="")
+            if cmd == "probe":
+                return subprocess.CompletedProcess(args, 0, stdout="PROBE_OK=true\n", stderr="")
+            if cmd == "launch-app":
+                return subprocess.CompletedProcess(args, 0, stdout="APP_PID=1\n", stderr="")
+            if cmd == "trigger":
+                raise KeyboardInterrupt()
+            if cmd == "cleanup":
+                return subprocess.CompletedProcess(args, 0, stdout="CLEANUP_OK=true\n", stderr="")
+            raise AssertionError(cmd)
+
+        def fake_resume() -> tuple[bool, str]:
+            nonlocal resumed
+            resumed = True
+            return True, "resumed"
+
+        with (
+            mock.patch.object(orca_l3, "_pause_prod_app", return_value=(True, "paused")),
+            mock.patch.object(orca_l3, "_resume_prod_app", side_effect=fake_resume),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                orca_l3.run_terminal_hud_suite(
+                    cases=[_sample_hud_cases()[3]],
+                    harness_fn=fake_harness,
+                    orca_client=FakeOrcaClient(),
+                    manage_prod_app=True,
+                )
+        cleanup_calls = [c for c in calls if c[0] == "cleanup"]
+        self.assertEqual(len(cleanup_calls), 1)
+        self.assertIn("--keep-logs", cleanup_calls[0])
+        self.assertTrue(resumed)
 
     def test_safe_wait_for_banner_retries_transient_errors_and_propagates_fatal(self) -> None:
         client = FakeOrcaClient(
@@ -587,6 +750,90 @@ class TestRunTerminalHudSuite(unittest.TestCase):
         self.assertIn("--keep-logs", cleanup_calls[0])
 
 
+class TestPrepareAppWindowSession(unittest.TestCase):
+    def test_capabilities_unavailable_blocks_without_prepare(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0)
+        client = FakeOrcaClient(caps_result={"supports": {"input": {"background": False}}})
+        res = orca_l3.prepare_app_window_session(harness_fn=h, orca_client=client)
+        self.assertEqual(res["status"], "BLOCKED")
+        self.assertEqual(res["exit_code"], 5)
+        self.assertFalse(any(c[0] == "prepare" for c in h.calls))
+
+        err_client = FakeOrcaClient(caps_result=RuntimeError("rpc down"))
+        res2 = orca_l3.prepare_app_window_session(harness_fn=h, orca_client=err_client)
+        self.assertEqual(res2["status"], "BLOCKED")
+        self.assertEqual(res2["exit_code"], 5)
+
+    def test_locked_defers_or_blocks(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=4)
+        self.assertEqual(
+            orca_l3.prepare_app_window_session(harness_fn=h, allow_locked_defer=True)["status"],
+            "DEFERRED_LOCKED",
+        )
+        res_block = orca_l3.prepare_app_window_session(harness_fn=h, allow_locked_defer=False)
+        self.assertEqual(res_block["status"], "BLOCKED")
+        self.assertEqual(res_block["exit_code"], 4)
+
+    def test_cleanup_runs_on_prepare_partial_failure_probe_failure_and_interrupt(self) -> None:
+        for fail_step in ("prepare_rc", "probe", "launch-app", "interrupt"):
+            with self.subTest(fail_step=fail_step):
+                calls: list[list[str]] = []
+
+                def fake_harness(args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
+                    calls.append(list(args))
+                    cmd = args[0]
+                    if cmd == "preflight":
+                        return subprocess.CompletedProcess(args, 0, stdout="PREFLIGHT_OK=true\n", stderr="")
+                    if cmd == "prepare":
+                        if fail_step == "prepare_rc":
+                            return subprocess.CompletedProcess(args, 1, stdout="RUN_DIR=/tmp/tv-e2e.win\n", stderr="prep err")
+                        return subprocess.CompletedProcess(args, 0, stdout="RUN_DIR=/tmp/tv-e2e.win\n", stderr="")
+                    if cmd == "probe":
+                        if fail_step == "probe":
+                            return subprocess.CompletedProcess(args, 1, stdout="", stderr="probe err")
+                        if fail_step == "interrupt":
+                            raise KeyboardInterrupt()
+                        return subprocess.CompletedProcess(args, 0, stdout="PROBE_OK=true\n", stderr="")
+                    if cmd == "launch-app":
+                        if fail_step == "launch-app":
+                            return subprocess.CompletedProcess(args, 1, stdout="", stderr="launch err")
+                        return subprocess.CompletedProcess(args, 0, stdout="APP_PID=1\n", stderr="")
+                    if cmd == "cleanup":
+                        return subprocess.CompletedProcess(args, 0, stdout="CLEANUP_OK=true\n", stderr="")
+                    raise AssertionError(cmd)
+
+                if fail_step == "interrupt":
+                    with self.assertRaises(KeyboardInterrupt):
+                        orca_l3.prepare_app_window_session(harness_fn=fake_harness, orca_client=FakeOrcaClient())
+                else:
+                    res = orca_l3.prepare_app_window_session(harness_fn=fake_harness, orca_client=FakeOrcaClient())
+                    self.assertEqual(res["status"], "FAIL")
+                    self.assertTrue(any("err" in n for n in res["notes"]))
+
+                cleanup_calls = [c for c in calls if c[0] == "cleanup"]
+                self.assertEqual(len(cleanup_calls), 1)
+                self.assertIn("--keep-logs", cleanup_calls[0])
+
+    def test_happy_path_filters_cua_window_cases(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0, run_dir="/tmp/tv-e2e.ready")
+        with mock.patch.object(
+            orca_l3.harness,
+            "load_catalog",
+            return_value={
+                "cases": [
+                    {"id": "win_ok", "suite": "app_window", "tier": "cua_window"},
+                    {"id": "win_opt", "suite": "app_window", "tier": "cua_optional"},
+                    {"id": "hud_x", "suite": "terminal_hud", "tier": "cua_required"},
+                ]
+            },
+        ):
+            res = orca_l3.prepare_app_window_session(harness_fn=h, orca_client=FakeOrcaClient())
+        self.assertEqual(res["status"], "SESSION_READY")
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["cases"], ["win_ok"])
+        self.assertFalse(any(c[0] == "cleanup" for c in h.calls))
+
+
 class TestAutoSuiteAndDryRun(unittest.TestCase):
     def test_auto_suite_skips_when_none(self) -> None:
         with (
@@ -603,6 +850,47 @@ class TestAutoSuiteAndDryRun(unittest.TestCase):
         self.assertEqual(payload["status"], "DRY_RUN")
         self.assertEqual(payload["suite"], "terminal_hud")
         self.assertGreaterEqual(len(payload["terminal_hud_cases"]), 5)
+
+    def test_suite_all_skips_app_window_when_hud_deferred_locked(self) -> None:
+        with (
+            mock.patch.object(orca_l3, "resolve_orca_cli", return_value="/usr/bin/orca"),
+            mock.patch.object(
+                orca_l3,
+                "run_terminal_hud_suite",
+                return_value={"suite": "terminal_hud", "status": "DEFERRED_LOCKED", "exit_code": 0, "cases": [], "notes": []},
+            ),
+            mock.patch.object(orca_l3, "prepare_app_window_session") as mock_prep,
+        ):
+            rc, payload = orca_l3.run_cli_plan(suite="all", base_ref="main", dry_run=False, allow_locked_defer=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["status"], "DEFERRED_LOCKED")
+        mock_prep.assert_not_called()
+
+    def test_missing_orca_cli_returns_blocked_5(self) -> None:
+        with mock.patch.object(orca_l3, "resolve_orca_cli", side_effect=FileNotFoundError("orca not found")):
+            rc, payload = orca_l3.run_cli_plan(suite="terminal_hud", base_ref="main", dry_run=False, allow_locked_defer=True)
+        self.assertEqual(rc, 5)
+        self.assertEqual(payload["status"], "BLOCKED")
+        self.assertIn("orca not found", payload["notes"][0])
+
+    def test_render_markdown_escapes_pipes_newlines_and_top_notes(self) -> None:
+        md = orca_l3._render_markdown(
+            {
+                "status": "FAIL",
+                "suite": "terminal_hud",
+                "notes": ["orca missing"],
+                "sections": [
+                    {
+                        "suite": "terminal_hud",
+                        "status": "FAIL",
+                        "cases": [{"id": "c1", "status": "FAIL", "observation": "a|b\nc", "evidence": "key=direct-ax|1"}],
+                    }
+                ],
+            }
+        )
+        self.assertIn("orca missing", md)
+        self.assertIn("a\\|b c", md)
+        self.assertIn("key=direct-ax\\|1", md)
 
 
 if __name__ == "__main__":

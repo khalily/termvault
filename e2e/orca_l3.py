@@ -77,6 +77,18 @@ def resolve_orca_cli() -> str:
     )
 
 
+def _supports_background_input(caps: Any) -> bool:
+    if not isinstance(caps, dict):
+        return False
+    supports = caps.get("supports")
+    if not isinstance(supports, dict):
+        return False
+    input_caps = supports.get("input")
+    if not isinstance(input_caps, dict):
+        return False
+    return bool(input_caps.get("background", False))
+
+
 class OrcaComputerClient:
     """Thin safety-guarded wrapper around `orca computer` targeting TermVault E2E only."""
 
@@ -96,8 +108,23 @@ class OrcaComputerClient:
         stdin_text: Optional[str] = None,
         timeout: float = 30.0,
     ) -> Dict[str, Any]:
-        if "--restore-window" in args:
-            raise ValueError("Refusing to pass --restore-window in background L3 runner.")
+        for idx, arg in enumerate(args):
+            if arg == "--restore-window" or arg.startswith("--restore-window="):
+                raise ValueError("Refusing to pass --restore-window in background L3 runner.")
+            if arg == "--app":
+                if idx + 1 >= len(args) or args[idx + 1] != E2E_BUNDLE_ID:
+                    bad = args[idx + 1] if idx + 1 < len(args) else "<missing>"
+                    raise ValueError(
+                        f"Refusing non-isolated target bundle id {bad!r}; "
+                        f"only {E2E_BUNDLE_ID!r} is permitted."
+                    )
+            elif arg.startswith("--app="):
+                app_val = arg[len("--app=") :]
+                if app_val != E2E_BUNDLE_ID:
+                    raise ValueError(
+                        f"Refusing non-isolated target bundle id {app_val!r}; "
+                        f"only {E2E_BUNDLE_ID!r} is permitted."
+                    )
         cmd = [self.orca_bin, "computer", *args, "--json"]
         proc = subprocess.run(
             cmd,
@@ -182,33 +209,31 @@ class OrcaComputerClient:
             args.append("--no-screenshot")
         return self._run_json(args, timeout=15.0)
 
-    def set_value_stdin(self, element_index: int, value: str) -> Dict[str, Any]:
-        return self._run_json(
-            [
-                "set-value",
-                "--app",
-                self.target_bundle_id,
-                "--element-index",
-                str(element_index),
-                "--value-stdin",
-            ],
-            stdin_text=value,
-            timeout=15.0,
-        )
+    def set_value_stdin(self, element_index: int, value: str, *, no_screenshot: bool = True) -> Dict[str, Any]:
+        args = [
+            "set-value",
+            "--app",
+            self.target_bundle_id,
+            "--element-index",
+            str(element_index),
+            "--value-stdin",
+        ]
+        if no_screenshot:
+            args.append("--no-screenshot")
+        return self._run_json(args, stdin_text=value, timeout=15.0)
 
-    def type_text_stdin(self, element_index: int, text: str) -> Dict[str, Any]:
-        return self._run_json(
-            [
-                "type-text",
-                "--app",
-                self.target_bundle_id,
-                "--element-index",
-                str(element_index),
-                "--text-stdin",
-            ],
-            stdin_text=text,
-            timeout=15.0,
-        )
+    def type_text_stdin(self, element_index: int, text: str, *, no_screenshot: bool = True) -> Dict[str, Any]:
+        args = [
+            "type-text",
+            "--app",
+            self.target_bundle_id,
+            "--element-index",
+            str(element_index),
+            "--text-stdin",
+        ]
+        if no_screenshot:
+            args.append("--no-screenshot")
+        return self._run_json(args, stdin_text=text, timeout=15.0)
 
 
 def default_harness_runner(args: List[str], timeout: float = 180.0) -> subprocess.CompletedProcess[str]:
@@ -425,39 +450,41 @@ def run_terminal_hud_suite(
         result["notes"].append(f"preflight failed (rc={preflight.returncode}): {preflight.stdout.strip()[:240]}")
         return result
 
-    caps = orca_client.capabilities()
-    bg_supported = bool(caps.get("supports", {}).get("input", {}).get("background", False))
-    if not bg_supported:
+    try:
+        caps = orca_client.capabilities()
+    except Exception as exc:
+        result["status"] = "BLOCKED"
+        result["exit_code"] = 5
+        result["notes"].append(f"Orca capabilities check failed: {exc}")
+        return result
+    if not _supports_background_input(caps):
         result["status"] = "BLOCKED"
         result["exit_code"] = 5
         result["notes"].append("Orca computer-use provider does not advertise supports.input.background=true.")
         return result
 
     run_dir = ""
-    had_failure = False
+    all_passed = False
     prod_paused = False
+    active_case_rec: Optional[Dict[str, Any]] = None
     try:
         prep = harness_fn(["prepare"], timeout=240.0)
-        if prep.returncode != 0:
-            had_failure = True
-            result["notes"].append(f"prepare failed (rc={prep.returncode}): {(prep.stderr or prep.stdout).strip()[:240]}")
-            return result
         run_dir = _extract_kv(prep.stdout, "RUN_DIR")
         result["run_dir"] = run_dir
+        if prep.returncode != 0:
+            result["notes"].append(f"prepare failed (rc={prep.returncode}): {(prep.stderr or prep.stdout).strip()[:240]}")
+            return result
         if not run_dir:
-            had_failure = True
             result["notes"].append("prepare succeeded without printing RUN_DIR.")
             return result
 
         probe = harness_fn(["probe", "--run-dir", run_dir], timeout=120.0)
         if probe.returncode != 0:
-            had_failure = True
             result["notes"].append(f"probe failed (rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()[:240]}")
             return result
 
         launch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "background"], timeout=60.0)
         if launch.returncode != 0:
-            had_failure = True
             result["status"] = "BLOCKED" if launch.returncode == 4 else "FAIL"
             result["exit_code"] = launch.returncode or 1
             result["notes"].append(f"launch-app failed (rc={launch.returncode}): {(launch.stderr or launch.stdout).strip()[:240]}")
@@ -467,6 +494,7 @@ def run_terminal_hud_suite(
             case_id = case["id"]
             cua_cfg = case.get("cua") or {}
             entry_rec: Dict[str, Any] = {"id": case_id, "status": "FAIL", "observation": "", "evidence": ""}
+            active_case_rec = entry_rec
             result["cases"].append(entry_rec)
 
             if manage_prod_app and case_id in ("direct_ssh_remote_kinit", "direct_ghostty_kinit") and not prod_paused:
@@ -476,14 +504,12 @@ def run_terminal_hud_suite(
 
             trig = harness_fn(["trigger", "--run-dir", run_dir, "--case", case_id, "--backend", "auto"], timeout=60.0)
             if trig.returncode == 3:
-                had_failure = True
                 entry_rec["status"] = "BLOCKED"
                 entry_rec["observation"] = "TRIGGER_MODE=manual (Ghostty Automation permission or manual command required)"
                 result["status"] = "BLOCKED"
                 result["exit_code"] = 3
                 return result
             if trig.returncode != 0:
-                had_failure = True
                 entry_rec["observation"] = f"trigger failed (rc={trig.returncode}): {(trig.stderr or trig.stdout).strip()[:180]}"
                 return result
 
@@ -492,11 +518,10 @@ def run_terminal_hud_suite(
                 ok, detail = check_banner_and_top_entry(tree_text, cua_cfg)
                 if not ok:
                     if (
-                        case_id in ("direct_ssh_remote_kinit", "direct_ghostty_kinit")
+                        case_id == "direct_ssh_remote_kinit"
                         and not tree_text.strip()
                         and _read_latest_ax_trusted(run_dir) is False
                     ):
-                        had_failure = True
                         entry_rec["status"] = "BLOCKED"
                         obs = (
                             f"TCC BLOCKED: no HUD popup for {case_id} "
@@ -508,24 +533,20 @@ def run_terminal_hud_suite(
                         result["status"] = "BLOCKED"
                         result["exit_code"] = 3
                         return result
-                    had_failure = True
                     entry_rec["observation"] = f"pre-return guard aborted: {detail}"
                     return result
 
                 if cua_cfg.get("expect_only_hud_window"):
                     insp = harness_fn(["inspect-windows", "--run-dir", run_dir], timeout=20.0)
                     if insp.returncode != 0:
-                        had_failure = True
                         entry_rec["observation"] = f"inspect-windows failed (rc={insp.returncode})"
                         return result
                     try:
                         win_info = json.loads(insp.stdout.strip())
                     except json.JSONDecodeError:
-                        had_failure = True
                         entry_rec["observation"] = "inspect-windows returned invalid JSON"
                         return result
                     if win_info.get("main_window_count") != 0 or win_info.get("hud_window_count") != 1:
-                        had_failure = True
                         entry_rec["observation"] = (
                             f"window isolation mismatch: main={win_info.get('main_window_count')}, "
                             f"hud={win_info.get('hud_window_count')}"
@@ -548,11 +569,11 @@ def run_terminal_hud_suite(
 
             ver = harness_fn(["verify", "--run-dir", run_dir, "--case", case_id], timeout=45.0)
             if ver.returncode != 0:
-                had_failure = True
                 entry_rec["evidence"] = (ver.stderr or ver.stdout).strip()[:240]
                 return result
             entry_rec["status"] = "PASS"
             entry_rec["evidence"] = (ver.stdout or "VERIFY_OK=true").strip()[:200]
+            active_case_rec = None
 
             if (
                 (case.get("trigger") == "window_open_then_tmux_kinit" or cua_cfg.get("expect_only_hud_window"))
@@ -560,7 +581,6 @@ def run_terminal_hud_suite(
             ):
                 relaunch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "background"], timeout=60.0)
                 if relaunch.returncode != 0:
-                    had_failure = True
                     result["status"] = "BLOCKED" if relaunch.returncode == 4 else "FAIL"
                     result["exit_code"] = relaunch.returncode or 1
                     result["notes"].append(
@@ -569,30 +589,44 @@ def run_terminal_hud_suite(
                     )
                     return result
 
+        all_passed = True
         result["status"] = "PASS"
         result["exit_code"] = 0
         return result
     except Exception as exc:
-        had_failure = True
+        if active_case_rec is not None and not active_case_rec.get("observation"):
+            if isinstance(exc, OrcaComputerError) and exc.code:
+                active_case_rec["observation"] = f"error ({exc.code}): {exc}"
+            else:
+                active_case_rec["observation"] = f"error: {exc}"
         result["notes"].append(f"unexpected error: {exc}")
         return result
     finally:
-        if prod_paused:
-            resumed, rnote = _resume_prod_app()
-            result["notes"].append(f"prod app resume: {rnote} (ok={resumed})")
+        keep_logs = not all_passed
         if run_dir:
             cleanup_args = ["cleanup", "--run-dir", run_dir]
-            if had_failure:
+            if keep_logs:
                 cleanup_args.append("--keep-logs")
-            cl = harness_fn(cleanup_args, timeout=60.0)
-            result["cleanup"] = f"rc={cl.returncode} keep_logs={had_failure}"
-            if cl.returncode != 0:
-                result["notes"].append(f"cleanup warning: {(cl.stderr or cl.stdout).strip()[:200]}")
+            try:
+                cl = harness_fn(cleanup_args, timeout=60.0)
+                result["cleanup"] = f"rc={cl.returncode} keep_logs={keep_logs}"
+                if cl.returncode != 0:
+                    result["notes"].append(f"cleanup warning: {(cl.stderr or cl.stdout).strip()[:200]}")
+            except Exception as exc:
+                result["cleanup"] = f"error keep_logs={keep_logs}"
+                result["notes"].append(f"cleanup error: {exc}")
+        if prod_paused:
+            try:
+                resumed, rnote = _resume_prod_app()
+                result["notes"].append(f"prod app resume: {rnote} (ok={resumed})")
+            except Exception as exc:
+                result["notes"].append(f"prod app resume error: {exc}")
 
 
 def prepare_app_window_session(
     *,
     harness_fn: Callable[..., subprocess.CompletedProcess[str]] = default_harness_runner,
+    orca_client: Any = None,
     allow_locked_defer: bool = False,
 ) -> Dict[str, Any]:
     """Prepare and launch TermVault E2E in window mode for agent-driven background `orca computer` checks."""
@@ -612,33 +646,87 @@ def prepare_app_window_session(
             "notes": [f"preflight failed (rc={preflight.returncode})"],
         }
 
+    if orca_client is not None:
+        try:
+            caps = orca_client.capabilities()
+        except Exception as exc:
+            return {
+                "suite": "app_window",
+                "status": "BLOCKED",
+                "exit_code": 5,
+                "notes": [f"Orca capabilities check failed: {exc}"],
+            }
+        if not _supports_background_input(caps):
+            return {
+                "suite": "app_window",
+                "status": "BLOCKED",
+                "exit_code": 5,
+                "notes": ["Orca computer-use provider does not advertise supports.input.background=true."],
+            }
+
     run_dir = ""
+    session_ready = False
     try:
         prep = harness_fn(["prepare"], timeout=240.0)
         run_dir = _extract_kv(prep.stdout, "RUN_DIR")
-        if prep.returncode != 0 or not run_dir:
-            return {"suite": "app_window", "status": "FAIL", "exit_code": 1, "notes": ["prepare failed"]}
+        if prep.returncode != 0:
+            detail = (prep.stderr or prep.stdout).strip()[:240]
+            return {
+                "suite": "app_window",
+                "status": "FAIL",
+                "exit_code": 1,
+                "run_dir": run_dir,
+                "notes": [f"prepare failed (rc={prep.returncode}): {detail}"],
+            }
+        if not run_dir:
+            return {
+                "suite": "app_window",
+                "status": "FAIL",
+                "exit_code": 1,
+                "notes": ["prepare succeeded without printing RUN_DIR."],
+            }
         probe = harness_fn(["probe", "--run-dir", run_dir], timeout=120.0)
         if probe.returncode != 0:
-            harness_fn(["cleanup", "--run-dir", run_dir, "--keep-logs"], timeout=60.0)
-            return {"suite": "app_window", "status": "FAIL", "exit_code": 1, "run_dir": run_dir, "notes": ["probe failed"]}
+            detail = (probe.stderr or probe.stdout).strip()[:240]
+            return {
+                "suite": "app_window",
+                "status": "FAIL",
+                "exit_code": 1,
+                "run_dir": run_dir,
+                "notes": [f"probe failed (rc={probe.returncode}): {detail}"],
+            }
         launch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "window"], timeout=60.0)
         if launch.returncode != 0:
-            harness_fn(["cleanup", "--run-dir", run_dir, "--keep-logs"], timeout=60.0)
-            return {"suite": "app_window", "status": "FAIL", "exit_code": launch.returncode or 1, "run_dir": run_dir, "notes": ["launch-app failed"]}
+            detail = (launch.stderr or launch.stdout).strip()[:240]
+            return {
+                "suite": "app_window",
+                "status": "FAIL",
+                "exit_code": launch.returncode or 1,
+                "run_dir": run_dir,
+                "notes": [f"launch-app failed (rc={launch.returncode}): {detail}"],
+            }
+        session_ready = True
         return {
             "suite": "app_window",
             "status": "SESSION_READY",
             "exit_code": 0,
             "run_dir": run_dir,
             "protocol": "e2e/ORCA_L3_PROTOCOL.md",
-            "cases": [c["id"] for c in harness.load_catalog()["cases"] if c.get("suite") == "app_window"],
+            "cases": [
+                c["id"]
+                for c in harness.load_catalog()["cases"]
+                if c.get("suite") == "app_window" and c.get("tier") == "cua_window"
+            ],
             "notes": ["Drive cases via background `orca computer` per e2e/ORCA_L3_PROTOCOL.md, then run harness cleanup."],
         }
     except Exception as exc:
-        if run_dir:
-            harness_fn(["cleanup", "--run-dir", run_dir, "--keep-logs"], timeout=60.0)
         return {"suite": "app_window", "status": "FAIL", "exit_code": 1, "run_dir": run_dir, "notes": [str(exc)]}
+    finally:
+        if run_dir and not session_ready:
+            try:
+                harness_fn(["cleanup", "--run-dir", run_dir, "--keep-logs"], timeout=60.0)
+            except Exception:
+                pass
 
 
 def _select_cases(suite: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -687,8 +775,18 @@ def run_cli_plan(
             "exit_code": 0,
         }
 
-    orca_bin = resolve_orca_cli()
-    client = OrcaComputerClient(orca_bin=orca_bin)
+    try:
+        orca_bin = resolve_orca_cli()
+        client = OrcaComputerClient(orca_bin=orca_bin)
+    except (FileNotFoundError, OSError, RuntimeError) as exc:
+        return 5, {
+            "status": "BLOCKED",
+            "suite": resolved_suite,
+            "route": route_info,
+            "sections": [],
+            "notes": [str(exc)],
+            "exit_code": 5,
+        }
     sections: List[Dict[str, Any]] = []
     overall_rc = 0
     overall_status = "PASS"
@@ -708,9 +806,10 @@ def run_cli_plan(
         elif hud_res["status"] == "DEFERRED_LOCKED":
             overall_status = "DEFERRED_LOCKED"
 
-    if win_cases and overall_rc == 0:
+    if win_cases and overall_rc == 0 and overall_status != "DEFERRED_LOCKED":
         win_res = prepare_app_window_session(
             harness_fn=default_harness_runner,
+            orca_client=client,
             allow_locked_defer=allow_locked_defer,
         )
         sections.append(win_res)
@@ -729,14 +828,20 @@ def run_cli_plan(
     }
 
 
+def _escape_md_cell(value: Any) -> str:
+    return str(value).replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|")
+
+
 def _render_markdown(payload: Dict[str, Any]) -> str:
     lines = [
-        f"# TermVault Orca L3 E2E Report",
+        "# TermVault Orca L3 E2E Report",
         "",
         f"- **L3_STATUS**: `{payload.get('status')}`",
         f"- **Suite**: `{payload.get('suite')}`",
-        "",
     ]
+    for note in payload.get("notes", []):
+        lines.append(f"- **Note**: {note}")
+    lines.append("")
     for sec in payload.get("sections", []):
         lines.append(f"## {sec.get('suite')} (`{sec.get('status')}`)")
         if sec.get("run_dir"):
@@ -748,16 +853,34 @@ def _render_markdown(payload: Dict[str, Any]) -> str:
         if sec.get("cases") and isinstance(sec["cases"][0], dict):
             lines.extend(["", "| Case | Status | Observation | Evidence |", "| --- | --- | --- | --- |"])
             for c in sec["cases"]:
-                lines.append(f"| `{c['id']}` | `{c['status']}` | {c.get('observation', '')} | {c.get('evidence', '')} |")
+                lines.append(
+                    f"| `{_escape_md_cell(c['id'])}` | `{_escape_md_cell(c['status'])}` | "
+                    f"{_escape_md_cell(c.get('observation', ''))} | {_escape_md_cell(c.get('evidence', ''))} |"
+                )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
 def cmd_check_env(_args: argparse.Namespace) -> int:
-    orca_bin = resolve_orca_cli()
-    client = OrcaComputerClient(orca_bin=orca_bin)
-    caps = client.capabilities()
-    bg = bool(caps.get("supports", {}).get("input", {}).get("background", False))
+    try:
+        orca_bin = resolve_orca_cli()
+        client = OrcaComputerClient(orca_bin=orca_bin)
+        caps = client.capabilities()
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "orca_bin": "",
+                    "provider": None,
+                    "background_input": False,
+                    "screen_locked": harness._is_screen_locked(),
+                    "error": str(exc),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 5
+    bg = _supports_background_input(caps)
     locked = harness._is_screen_locked()
     info = {
         "orca_bin": orca_bin,
