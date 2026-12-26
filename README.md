@@ -1,40 +1,101 @@
 # TermVault
 
+English | [简体中文](README.zh-CN.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-informational.svg)](https://www.apple.com/macos/)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B%20(arm64%20%7C%20x86__64)-informational.svg)](https://www.apple.com/macos/)
 [![CI](https://github.com/khalily/termvault/actions/workflows/ci.yml/badge.svg)](https://github.com/khalily/termvault/actions/workflows/ci.yml)
 
-专为 macOS 终端（Ghostty 优先）打造的原生密码与 SSH 私钥管理工具，直接读写 iCloud Drive 中的 `terminal.kdbx`（KDBX 4.0，与 KeePassXC 100% 零迁移双向兼容）。
+A native macOS password, TOTP, and SSH private key manager crafted for terminal workflows (**Ghostty-first**, with support for **tmux**, **iTerm2**, **Terminal.app**, **Orca**, and more). TermVault reads and writes KeePassXC-compatible **KDBX 4.0** databases (`terminal.kdbx`) directly with zero migration.
 
-## 核心特性
+> **Full Product Manual**: Read the complete [**User Guide (English)**](docs/user-guide.md) | [**产品使用手册（中文）**](docs/user-guide.zh-CN.md)
 
-- **聚焦两大场景**：终端密码 + TOTP 动态验证码、SSH 私钥托管（内置 OpenSSH `IdentityAgent`）。
-- **Touch ID 自动解锁**：打包脚本自动探测本机 `Apple Development` / `Developer ID Application` 证书签名（未找到时回退到 ad-hoc 签名），支持 Secure Enclave 密封与登录钥匙串双层回退，重启/`⌘Q` 后仍可指纹解锁。
-- **Ghostty 三态防明文误输守卫**：
-  - 🟢 本地密码框（`ICANON=1, ECHO=0` 或 Ghostty 安全输入）：`↩` 直接注入；
-  - 🟡 远端 SSH / `tmux` Raw 会话（`ICANON=0, ECHO=0`）：顶栏高对比显示目标窗口与命令，`↩` 直接注入，`⌘C` 隐匿复制；
-  - 🔴 本地普通命令行（`ICANON=1, ECHO=1`）：硬拦截直接注入，`↩` 仅隐匿复制（标记 `ConcealedType` + 30 秒自动清空）。
-- **`terminal.kdbx` 零迁移**：原生兼容 `otp`（`otpauth://`）、`<AutoType>`、`KeeAgent.settings` XML 与私钥附件、`<History>`。
-- **iCloud 同步与原子备份**：写前内存往返校验、`NSFileCoordinator` 原子替换、`terminal.old.kdbx`、本地/iCloud 滚动快照与无损冲突合并。
+## Screenshots
 
-## 常用命令
+| Main Vault & Live TOTP | Quick Access HUD & Three-State Guard | SSH Key & KeeAgent Details |
+| --- | --- | --- |
+| ![Main window](docs/assets/main-window.png) | ![Quick Access HUD](docs/assets/quick-access-hud.png) | ![SSH Key detail](docs/assets/ssh-key-detail.png) |
+
+## Key Features
+
+- **Focused on Terminal Credentials**: Manage terminal passwords with live `otpauth://` TOTP countdowns alongside SSH private keys via a built-in OpenSSH `IdentityAgent`.
+- **Three-State Anti-Leak Guard**:
+  - **Local password prompt** (`ICANON=1, ECHO=0` or Secure Input): `↩` injects directly.
+  - **Remote SSH / `tmux` raw session** (`ICANON=0, ECHO=0`): High-contrast target banner; `↩` injects after confirmation, `⌘C` copies concealed.
+  - **Local normal shell** (`ICANON=1, ECHO=1`): Hard-blocks direct injection; `↩` falls back to concealed clipboard (`ConcealedType` + 30s auto-clear).
+- **100% KeePassXC KDBX 4.0 Zero-Migration**: Native support for `otp`, `<AutoType>` sequences, `KeeAgent.settings` XML + binary key attachments, `<History>`, and recycle bin.
+- **In-App Vault Creation & Switching**: Create a brand-new KDBX 4.0 vault directly from the unlock screen or Settings (defaults to iCloud Drive `Vault/terminal.kdbx`, falling back to `~/Documents/TermVault/terminal.kdbx` when iCloud is unavailable).
+- **Dual-Tier Touch ID Unlock**: Seals the master key with Secure Enclave P-256 ECIES when available, falling back to local login Keychain (never synced to iCloud Keychain) gated by `LAContext`.
+- **iCloud Atomic Sync & Conflict Merge**: Round-trip integrity verification before write, `NSFileCoordinator` atomic replacement, `.old.kdbx` + rolling `0600` snapshots, and lossless conflict merging.
+- **Apple Silicon & Intel Releases**: Prebuilt `arm64` and `x86_64` archives for macOS 14+.
+
+## Quick Start
+
+### 1. Download from GitHub Releases
+
+Download the archive matching your Mac (`arm64` for Apple Silicon, `x86_64` for Intel) from [Releases](https://github.com/khalily/termvault/releases):
+
+- `TermVault-vX.Y.Z-macos-{arm64,x86_64}.zip` — macOS app bundle
+- `tv-vX.Y.Z-macos-{arm64,x86_64}.tar.gz` — `tv` CLI tool
+- `SHA256SUMS.txt` — SHA-256 checksums
+
+Because open-source releases are currently ad-hoc signed, remove the quarantine attribute before first launch:
 
 ```bash
-make check        # 运行脱敏/格式/vet 门禁与 Go (-race) + Swift 全部单元测试
-make build        # 编译 Go 核心引擎、tv CLI 与签名后的 TermVault.app
-make test         # 仅运行 Go (-race) 与 Swift 全部单元测试
-make fmt          # 使用 gofmt 格式化 Go 代码
-make setup-hooks  # 可选：启用仓库级 .githooks（阻止直提 main、校验提交规范）
-make install      # 安装 /Applications/TermVault.app、~/.local/bin/tv 与 LaunchAgent
+unzip TermVault-v0.1.0-macos-arm64.zip -d /Applications/
+xattr -cr /Applications/TermVault.app
+open /Applications/TermVault.app
 ```
 
-可选环境变量：`TERMVAULT_SIGN_IDENTITY`（指定签名证书或 `-` 强制 ad-hoc）、`TERMVAULT_BUNDLE_ID`（覆盖 `CFBundleIdentifier` 与 `LaunchAgent` label，默认 `io.termvault.app`）、`TERMVAULT_VAULT_PATH`（覆盖默认密码库路径）。
+*(Replace `arm64` with `x86_64` on Intel Macs.)*
 
-## 参与贡献与开源治理
+### 2. First Run
 
-- [贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md)：GitHub Flow、Conventional Commits、TDD 与代码规范
-- [安全政策（SECURITY.md）](SECURITY.md)：私密漏洞上报流程与安全设计边界
-- [变更日志（CHANGELOG.md）](CHANGELOG.md)：版本变更记录
-- [Agent 开发规范（AGENTS.md）](AGENTS.md)：AI Agent 开发红线与闭环流程
-- [发版手册（docs/RELEASE.md）](docs/RELEASE.md)：版本号同步、Tag 发版与 GitHub 分支保护清单
-- [开源协议（LICENSE）](LICENSE)：MIT License
+- **No existing `.kdbx`?** Click **新建密码库… (Create New Vault…)** on the unlock screen, pick a save location, set a master password (optional `.keyx` key file), and optionally enable Touch ID.
+- **Already using KeePassXC?** Click **选择已有 .kdbx 文件… (Choose Existing .kdbx…)** to open your existing database directly.
+
+### 3. Enable Built-In SSH Agent (Optional)
+
+Add the following to `~/.ssh/config`:
+
+```sshconfig
+Host *
+    IdentityAgent "~/Library/Application Support/TermVault/ssh-agent.sock"
+```
+
+### 4. Use the `tv` CLI (Optional)
+
+```bash
+tv list --type password
+tv get bastion.example.com --field otp
+tv ssh-list
+tv status
+```
+
+## Build from Source
+
+Requirements: macOS 14+, Go (version in [`core/go.mod`](core/go.mod)), Swift 6.0+ (Xcode Command Line Tools or Xcode).
+
+```bash
+make check                                      # Run hygiene, gofmt, go vet, Go (-race), Swift, and E2E unit tests
+make build                                      # Build for the current Mac architecture
+TERMVAULT_ARCH=x86_64 make build                # Cross-compile for Intel (x86_64)
+TERMVAULT_SIGN_IDENTITY=- make build            # Force ad-hoc signing
+make install                                    # Install /Applications/TermVault.app, ~/.local/bin/tv, and LaunchAgent
+```
+
+Optional environment variables: `TERMVAULT_ARCH` (`arm64` / `x86_64`), `TERMVAULT_SIGN_IDENTITY` (signing certificate or `-` for ad-hoc), `TERMVAULT_BUNDLE_ID` (default `io.termvault.app`), `TERMVAULT_VAULT_PATH` (default vault path override).
+
+## AI-Native Engineering & Testing
+
+This repository includes optional AI agent and Orca workflow configs (`AGENTS.md`, `CLAUDE.md`, `orca.yaml`, `.agents/skills/`, and [`e2e/`](e2e/)). **External contributors do not need Orca or any AI tools** — `make check` and the headless loopback suite (`make e2e-l2-headless`) run completely standalone. See [`docs/e2e-testing.md`](docs/e2e-testing.md) for the full L1/L2/L3 test pyramid.
+
+## Governance & Documentation
+
+- [User Guide (English)](docs/user-guide.md) / [产品使用手册（中文）](docs/user-guide.zh-CN.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
+- [Release & Branch Protection Guide](docs/RELEASE.md)
+- [Agent Workflow Spec](AGENTS.md)
+- [License (MIT)](LICENSE)

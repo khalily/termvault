@@ -21,6 +21,8 @@ docs/     # 运维与发版手册
 
 ## 标准 GitHub Flow 流程
 
+> **说明**：仓库中的 `AGENTS.md`、`CLAUDE.md`、`orca.yaml` 与 `.agents/skills/` 为维护者使用的可选 AI Agent / Orca 工作流配置；外部贡献者无需安装 Orca 或任何 AI 工具，只需运行 `make check`（及无头回环测试 `make e2e-l2-headless`）即可完整参与开发与提交 PR。
+
 本项目遵循标准 GitHub Flow，所有改动均须通过 Pull Request 合并：
 
 1. **同步主干并切出特性分支**：禁止直接向 `main` 提交或推送。分支命名遵循 `<type>/<short-slug>`，例如：
