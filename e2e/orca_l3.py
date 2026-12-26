@@ -26,6 +26,26 @@ HARNESS_SCRIPT = SCRIPT_DIR / "harness.py"
 DEFAULT_ORCA_BIN = Path("/Applications/Orca.app/Contents/Resources/bin/orca")
 E2E_BUNDLE_ID = "io.termvault.app.e2e"
 PROD_LAUNCH_AGENT_LABEL = "io.termvault.app"
+TRANSIENT_WINDOW_ERROR_CODES = frozenset({"window_not_found", "window_stale", "app_not_found"})
+
+
+class OrcaComputerError(RuntimeError):
+    """Structured error raised by `orca computer` CLI invocations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        command: str = "",
+        code: str = "",
+        returncode: int = 1,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.command = command
+        self.code = code
+        self.returncode = returncode
+        self.payload = payload if payload is not None else {}
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -89,17 +109,55 @@ class OrcaComputerClient:
             check=False,
         )
         stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        command = args[0] if args else ""
+        raw_for_json = stdout or stderr
+        payload: Optional[Dict[str, Any]] = None
+        if raw_for_json:
+            try:
+                parsed = json.loads(raw_for_json)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except json.JSONDecodeError:
+                payload = None
+
+        if payload is not None and payload.get("ok") is False:
+            err_obj = payload.get("error")
+            code = ""
+            message = ""
+            if isinstance(err_obj, dict):
+                code = str(err_obj.get("code") or "")
+                message = str(err_obj.get("message") or "")
+            elif err_obj is not None:
+                message = str(err_obj)
+            detail = f"{code}: {message}".strip(": ") if (code or message) else (stderr or stdout or f"exit {proc.returncode}")
+            raise OrcaComputerError(
+                f"orca computer {command} failed ({proc.returncode}): {detail}",
+                command=command,
+                code=code,
+                returncode=proc.returncode,
+                payload=payload,
+            )
+
         if proc.returncode != 0:
-            err = (proc.stderr or stdout or f"exit {proc.returncode}").strip()
-            raise RuntimeError(f"orca computer {' '.join(args[:2])} failed ({proc.returncode}): {err}")
+            err = stderr or stdout or f"exit {proc.returncode}"
+            raise OrcaComputerError(
+                f"orca computer {' '.join(args[:2])} failed ({proc.returncode}): {err}",
+                command=command,
+                code="",
+                returncode=proc.returncode,
+                payload=payload,
+            )
+
         if not stdout:
             return {"ok": True, "result": {}}
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Invalid JSON from orca computer {args[0]}: {exc}") from exc
-        if isinstance(payload, dict) and payload.get("ok") is False:
-            raise RuntimeError(f"orca computer {args[0]} reported error: {payload.get('error') or payload}")
+        if payload is None:
+            raise OrcaComputerError(
+                f"Invalid JSON from orca computer {command}",
+                command=command,
+                code="invalid_json",
+                returncode=proc.returncode,
+            )
         return payload
 
     def capabilities(self) -> Dict[str, Any]:
@@ -118,11 +176,11 @@ class OrcaComputerClient:
             timeout=max(15.0, timeout_ms / 1000.0 + 5.0),
         )
 
-    def press_key(self, key: str) -> Dict[str, Any]:
-        return self._run_json(
-            ["press-key", "--app", self.target_bundle_id, "--key", key],
-            timeout=15.0,
-        )
+    def press_key(self, key: str, *, no_screenshot: bool = True) -> Dict[str, Any]:
+        args = ["press-key", "--app", self.target_bundle_id, "--key", key]
+        if no_screenshot:
+            args.append("--no-screenshot")
+        return self._run_json(args, timeout=15.0)
 
     def set_value_stdin(self, element_index: int, value: str) -> Dict[str, Any]:
         return self._run_json(
@@ -193,27 +251,38 @@ def check_banner_and_top_entry(tree_text: str, cua_cfg: Dict[str, Any]) -> Tuple
     if not tree_text.strip():
         return False, "banner check failed: empty accessibility tree"
 
+    lines = tree_text.splitlines()
     expected_banner = cua_cfg.get("expect_banner_contains")
     expected_banners_any = cua_cfg.get("expect_banner_contains_any") or []
     matched_banner = ""
+    banner_line_idx = -1
     if expected_banner:
-        if expected_banner not in tree_text:
+        for idx, line in enumerate(lines):
+            if expected_banner in line:
+                matched_banner = expected_banner
+                banner_line_idx = idx
+                break
+        if not matched_banner:
             return False, f"banner mismatch: expected {expected_banner!r}"
-        matched_banner = expected_banner
     elif expected_banners_any:
-        for candidate in expected_banners_any:
-            if candidate in tree_text:
-                matched_banner = candidate
+        for idx, line in enumerate(lines):
+            for candidate in expected_banners_any:
+                if candidate in line:
+                    matched_banner = candidate
+                    banner_line_idx = idx
+                    break
+            if matched_banner:
                 break
         if not matched_banner:
             return False, f"banner mismatch: expected any of {expected_banners_any!r}"
 
     top_entry = cua_cfg.get("expect_top_entry")
     if top_entry:
-        # Compare line positions of known synthetic entry titles to confirm top-ranked order.
+        # Scan only lines below the matched banner so banner titles cannot shadow entry order.
+        entry_lines = lines[banner_line_idx + 1 :] if banner_line_idx >= 0 else lines
         candidate_titles = sorted(set(["kinit", "ecs", "bastion-totp", "deploy-ed25519", top_entry]))
         positions: List[Tuple[int, str]] = []
-        for idx, line in enumerate(tree_text.splitlines()):
+        for idx, line in enumerate(entry_lines):
             low = line.lower()
             for title in candidate_titles:
                 if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(title.lower())}(?![A-Za-z0-9_-])", low):
@@ -264,19 +333,49 @@ def _resume_prod_app() -> Tuple[bool, str]:
     return False, (res.stderr or res.stdout or "").strip()
 
 
-def _safe_wait_for_banner(orca_client: Any, cua_cfg: Dict[str, Any], timeout_ms: int = 10000) -> str:
+def _read_latest_ax_trusted(run_dir: str) -> Optional[bool]:
+    if not run_dir:
+        return None
+    err_log = Path(run_dir) / "termvault.err.log"
+    if not err_log.is_file():
+        return None
+    try:
+        text = err_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    matches = re.findall(r"\baxTrusted=(true|false)\b", text)
+    if not matches:
+        return None
+    return matches[-1] == "true"
+
+
+def _safe_wait_for_banner(
+    orca_client: Any,
+    cua_cfg: Dict[str, Any],
+    timeout_ms: int = 10000,
+    poll_interval: float = 0.25,
+) -> str:
     expected = cua_cfg.get("expect_banner_contains")
     expected_any = cua_cfg.get("expect_banner_contains_any") or []
-    deadline = time.monotonic() + max(2.0, timeout_ms / 1000.0)
+    deadline = time.monotonic() + max(0.5, timeout_ms / 1000.0)
     last_tree = ""
     while True:
         if expected:
+            remaining_ms = max(500, int((deadline - time.monotonic()) * 1000))
             try:
-                orca_client.wait_text(expected, timeout_ms=min(5000, timeout_ms))
+                orca_client.wait_text(expected, timeout_ms=min(5000, remaining_ms))
+            except OrcaComputerError as exc:
+                if exc.code not in TRANSIENT_WINDOW_ERROR_CODES and exc.code != "wait_timeout":
+                    raise
             except Exception:
                 pass
-        state = orca_client.get_app_state(no_screenshot=True)
-        last_tree = _extract_tree_text(state)
+        try:
+            state = orca_client.get_app_state(no_screenshot=True)
+            last_tree = _extract_tree_text(state)
+        except OrcaComputerError as exc:
+            if exc.code not in TRANSIENT_WINDOW_ERROR_CODES:
+                raise
+            last_tree = ""
         if expected and expected in last_tree:
             return last_tree
         if expected_any and any(b in last_tree for b in expected_any):
@@ -285,7 +384,7 @@ def _safe_wait_for_banner(orca_client: Any, cua_cfg: Dict[str, Any], timeout_ms:
             return last_tree
         if time.monotonic() >= deadline:
             return last_tree
-        time.sleep(0.25)
+        time.sleep(poll_interval)
 
 
 def run_terminal_hud_suite(
@@ -364,7 +463,7 @@ def run_terminal_hud_suite(
             result["notes"].append(f"launch-app failed (rc={launch.returncode}): {(launch.stderr or launch.stdout).strip()[:240]}")
             return result
 
-        for case in cases:
+        for idx, case in enumerate(cases):
             case_id = case["id"]
             cua_cfg = case.get("cua") or {}
             entry_rec: Dict[str, Any] = {"id": case_id, "status": "FAIL", "observation": "", "evidence": ""}
@@ -389,6 +488,30 @@ def run_terminal_hud_suite(
                 return result
 
             if cua_cfg.get("expect_popup", False):
+                tree_text = _safe_wait_for_banner(orca_client, cua_cfg, timeout_ms=10000)
+                ok, detail = check_banner_and_top_entry(tree_text, cua_cfg)
+                if not ok:
+                    if (
+                        case_id in ("direct_ssh_remote_kinit", "direct_ghostty_kinit")
+                        and not tree_text.strip()
+                        and _read_latest_ax_trusted(run_dir) is False
+                    ):
+                        had_failure = True
+                        entry_rec["status"] = "BLOCKED"
+                        obs = (
+                            f"TCC BLOCKED: no HUD popup for {case_id} "
+                            "(axTrusted=false; io.termvault.app.e2e lacks Accessibility and Ghostty Automation permission)"
+                        )
+                        if not manage_prod_app and harness._is_prod_termvault_running():
+                            obs += "; production io.termvault.app is running (pass --manage-prod-app to pause during direct Ghostty cases)"
+                        entry_rec["observation"] = obs
+                        result["status"] = "BLOCKED"
+                        result["exit_code"] = 3
+                        return result
+                    had_failure = True
+                    entry_rec["observation"] = f"pre-return guard aborted: {detail}"
+                    return result
+
                 if cua_cfg.get("expect_only_hud_window"):
                     insp = harness_fn(["inspect-windows", "--run-dir", run_dir], timeout=20.0)
                     if insp.returncode != 0:
@@ -409,14 +532,17 @@ def run_terminal_hud_suite(
                         )
                         return result
 
-                tree_text = _safe_wait_for_banner(orca_client, cua_cfg, timeout_ms=10000)
-                ok, detail = check_banner_and_top_entry(tree_text, cua_cfg)
-                if not ok:
-                    had_failure = True
-                    entry_rec["observation"] = f"pre-return guard aborted: {detail}"
-                    return result
-                entry_rec["observation"] = f"background AX verified ({detail}); sent Return"
-                orca_client.press_key("Return")
+                try:
+                    orca_client.press_key("Return")
+                    entry_rec["observation"] = f"background AX verified ({detail}); sent Return"
+                except OrcaComputerError as exc:
+                    if exc.code in TRANSIENT_WINDOW_ERROR_CODES:
+                        entry_rec["observation"] = (
+                            f"background AX verified ({detail}); sent Return "
+                            f"(HUD dismissed before post-action snapshot: {exc.code})"
+                        )
+                    else:
+                        raise
             else:
                 entry_rec["observation"] = "negative case: skipped AX/screenshot on zero-window background app"
 
@@ -427,6 +553,21 @@ def run_terminal_hud_suite(
                 return result
             entry_rec["status"] = "PASS"
             entry_rec["evidence"] = (ver.stdout or "VERIFY_OK=true").strip()[:200]
+
+            if (
+                (case.get("trigger") == "window_open_then_tmux_kinit" or cua_cfg.get("expect_only_hud_window"))
+                and idx + 1 < len(cases)
+            ):
+                relaunch = harness_fn(["launch-app", "--run-dir", run_dir, "--mode", "background"], timeout=60.0)
+                if relaunch.returncode != 0:
+                    had_failure = True
+                    result["status"] = "BLOCKED" if relaunch.returncode == 4 else "FAIL"
+                    result["exit_code"] = relaunch.returncode or 1
+                    result["notes"].append(
+                        f"relaunch background after {case_id} failed (rc={relaunch.returncode}): "
+                        f"{(relaunch.stderr or relaunch.stdout).strip()[:240]}"
+                    )
+                    return result
 
         result["status"] = "PASS"
         result["exit_code"] = 0

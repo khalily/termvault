@@ -99,6 +99,35 @@ class TestOrcaComputerClientGuardrails(unittest.TestCase):
         self.assertNotIn("typed-secret-value", " ".join(type_cmd))
         self.assertEqual(type_input, "typed-secret-value")
 
+        press_cmd, _ = calls[2]
+        self.assertIn("--no-screenshot", press_cmd)
+
+    def test_structured_json_error_raises_orca_computer_error(self) -> None:
+        err_payload = {
+            "id": "req-1",
+            "ok": False,
+            "error": {
+                "code": "window_not_found",
+                "message": "app 'TermVault E2E' has visible windows but exposes no accessibility window",
+            },
+        }
+        with mock.patch.object(
+            orca_l3.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                ["orca", "computer", "press-key"],
+                1,
+                stdout=json.dumps(err_payload),
+                stderr="",
+            ),
+        ):
+            client = orca_l3.OrcaComputerClient(orca_bin="/usr/bin/orca")
+            with self.assertRaises(orca_l3.OrcaComputerError) as ctx:
+                client.press_key("Return")
+        self.assertEqual(ctx.exception.code, "window_not_found")
+        self.assertEqual(ctx.exception.command, "press-key")
+        self.assertEqual(ctx.exception.returncode, 1)
+
     def test_capabilities_rejects_missing_background_support(self) -> None:
         resp = {
             "ok": True,
@@ -152,23 +181,49 @@ class TestCheckBannerAndTopEntry(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("top entry", detail)
 
+    def test_banner_title_does_not_shadow_entry_order(self) -> None:
+        tree = (
+            "window Quick Access\n"
+            "  text Ghostty · tmux · kinit\n"
+            "  text 检测到无回显密码框\n"
+            "  row ecs alice\n"
+            "  row kinit alice\n"
+        )
+        ok, detail = orca_l3.check_banner_and_top_entry(
+            tree,
+            {"expect_banner_contains": "检测到无回显密码框", "expect_top_entry": "kinit"},
+        )
+        self.assertFalse(ok)
+        self.assertIn("top entry", detail)
+
 
 class FakeHarnessRunner:
-    def __init__(self, preflight_rc: int = 0, trigger_rc_by_case: dict[str, int] | None = None, verify_rc_by_case: dict[str, int] | None = None, window_inspect: dict | None = None) -> None:
+    def __init__(
+        self,
+        preflight_rc: int = 0,
+        trigger_rc_by_case: dict[str, int] | None = None,
+        verify_rc_by_case: dict[str, int] | None = None,
+        window_inspect: dict | None = None,
+        run_dir: str = "/tmp/tv-e2e.mock123",
+        timeline: list[str] | None = None,
+    ) -> None:
         self.preflight_rc = preflight_rc
         self.trigger_rc_by_case = trigger_rc_by_case or {}
         self.verify_rc_by_case = verify_rc_by_case or {}
         self.window_inspect = window_inspect or {"main_window_count": 0, "hud_window_count": 1}
+        self.run_dir = run_dir
+        self.timeline = timeline if timeline is not None else []
         self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(args))
         cmd = args[0]
+        self.timeline.append(f"harness:{cmd}")
         if cmd == "preflight":
             out = "SCREEN_LOCKED=true\n" if self.preflight_rc == 4 else "SCREEN_LOCKED=false\nPREFLIGHT_OK=true\n"
             return subprocess.CompletedProcess(args, self.preflight_rc, stdout=out, stderr="")
         if cmd == "prepare":
-            return subprocess.CompletedProcess(args, 0, stdout="RUN_DIR=/tmp/tv-e2e.mock123\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=f"RUN_DIR={self.run_dir}\n", stderr="")
         if cmd == "probe":
             return subprocess.CompletedProcess(args, 0, stdout="PROBE_OK=true\n", stderr="")
         if cmd == "launch-app":
@@ -190,8 +245,17 @@ class FakeHarnessRunner:
 
 
 class FakeOrcaClient:
-    def __init__(self, tree_by_call: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        tree_by_call: list[str] | None = None,
+        press_key_exc: Exception | None = None,
+        get_state_effects: list[object] | None = None,
+        timeline: list[str] | None = None,
+    ) -> None:
         self.tree_by_call = list(tree_by_call or [])
+        self.press_key_exc = press_key_exc
+        self.get_state_effects = list(get_state_effects) if get_state_effects is not None else None
+        self.timeline = timeline if timeline is not None else []
         self.actions: list[tuple[str, str]] = []
 
     def capabilities(self) -> dict:
@@ -199,15 +263,25 @@ class FakeOrcaClient:
 
     def wait_text(self, text: str, timeout_ms: int = 10000) -> dict:
         self.actions.append(("wait_text", text))
+        self.timeline.append("orca:wait_text")
         return {"ok": True}
 
     def get_app_state(self, no_screenshot: bool = True) -> dict:
         self.actions.append(("get_app_state", str(no_screenshot)))
+        self.timeline.append("orca:get_app_state")
+        if self.get_state_effects is not None:
+            effect = self.get_state_effects.pop(0) if self.get_state_effects else ""
+            if isinstance(effect, Exception):
+                raise effect
+            return {"ok": True, "result": {"snapshot": {"treeText": str(effect)}}}
         tree = self.tree_by_call.pop(0) if self.tree_by_call else "检测到无回显密码框\nkinit alice\necs alice\n"
         return {"ok": True, "result": {"snapshot": {"treeText": tree}}}
 
     def press_key(self, key: str) -> dict:
         self.actions.append(("press_key", key))
+        self.timeline.append("orca:press_key")
+        if self.press_key_exc is not None:
+            raise self.press_key_exc
         return {"ok": True, "result": {"action": {"delivery": "background"}}}
 
 
@@ -345,6 +419,171 @@ class TestRunTerminalHudSuite(unittest.TestCase):
         self.assertEqual(res["status"], "FAIL")
         self.assertEqual(sum(1 for a, _ in client.actions if a == "press_key"), 0)
         cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
+        self.assertIn("--keep-logs", cleanup_calls[0])
+
+    def test_press_key_window_not_found_passes_when_verify_passes(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0, verify_rc_by_case={"kinit_tmux_autofill": 0})
+        client = FakeOrcaClient(
+            tree_by_call=["window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n"],
+            press_key_exc=orca_l3.OrcaComputerError(
+                "window disappeared after Return",
+                command="press-key",
+                code="window_not_found",
+                returncode=1,
+            ),
+        )
+        res = orca_l3.run_terminal_hud_suite(
+            cases=_sample_hud_cases()[:1],
+            harness_fn=h,
+            orca_client=client,
+        )
+        self.assertEqual(res["status"], "PASS")
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["cases"][0]["status"], "PASS")
+        self.assertIn("window_not_found", res["cases"][0]["observation"])
+        self.assertTrue(any(c[0] == "verify" for c in h.calls))
+        cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
+        self.assertEqual(len(cleanup_calls), 1)
+        self.assertNotIn("--keep-logs", cleanup_calls[0])
+
+    def test_press_key_window_not_found_fails_when_verify_fails(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0, verify_rc_by_case={"kinit_tmux_autofill": 1})
+        client = FakeOrcaClient(
+            tree_by_call=["window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n"],
+            press_key_exc=orca_l3.OrcaComputerError(
+                "window disappeared after Return",
+                command="press-key",
+                code="window_not_found",
+                returncode=1,
+            ),
+        )
+        res = orca_l3.run_terminal_hud_suite(
+            cases=_sample_hud_cases()[:1],
+            harness_fn=h,
+            orca_client=client,
+        )
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertEqual(res["cases"][0]["status"], "FAIL")
+        cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
+        self.assertIn("--keep-logs", cleanup_calls[0])
+
+    def test_press_key_non_dismiss_error_fails_and_keeps_logs(self) -> None:
+        h = FakeHarnessRunner(preflight_rc=0)
+        client = FakeOrcaClient(
+            tree_by_call=["window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n"],
+            press_key_exc=orca_l3.OrcaComputerError(
+                "background input unavailable",
+                command="press-key",
+                code="background_unavailable",
+                returncode=1,
+            ),
+        )
+        res = orca_l3.run_terminal_hud_suite(
+            cases=_sample_hud_cases()[:1],
+            harness_fn=h,
+            orca_client=client,
+        )
+        self.assertEqual(res["status"], "FAIL")
+        self.assertEqual(res["exit_code"], 1)
+        self.assertFalse(any(c[0] == "verify" for c in h.calls))
+        cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
+        self.assertIn("--keep-logs", cleanup_calls[0])
+
+    def test_safe_wait_for_banner_retries_transient_errors_and_propagates_fatal(self) -> None:
+        client = FakeOrcaClient(
+            get_state_effects=[
+                orca_l3.OrcaComputerError("not found yet", command="get-app-state", code="window_not_found"),
+                orca_l3.OrcaComputerError("app starting", command="get-app-state", code="app_not_found"),
+                "window Quick Access\n  text 远端会话 Raw 模式\n  row kinit alice\n",
+            ]
+        )
+        tree = orca_l3._safe_wait_for_banner(
+            client,
+            {"expect_banner_contains_any": ["检测到无回显密码框", "远端会话 Raw 模式"]},
+            timeout_ms=2000,
+            poll_interval=0.01,
+        )
+        self.assertIn("远端会话 Raw 模式", tree)
+        self.assertEqual(sum(1 for a, _ in client.actions if a == "get_app_state"), 3)
+
+        fatal_client = FakeOrcaClient(
+            get_state_effects=[
+                orca_l3.OrcaComputerError("denied", command="get-app-state", code="accessibility_error"),
+            ]
+        )
+        with self.assertRaises(orca_l3.OrcaComputerError) as ctx:
+            orca_l3._safe_wait_for_banner(
+                fatal_client,
+                {"expect_banner_contains_any": ["检测到无回显密码框", "远端会话 Raw 模式"]},
+                timeout_ms=2000,
+                poll_interval=0.01,
+            )
+        self.assertEqual(ctx.exception.code, "accessibility_error")
+
+    def test_hud_hides_main_window_waits_before_inspect_and_relaunches_background(self) -> None:
+        timeline: list[str] = []
+        h = FakeHarnessRunner(
+            preflight_rc=0,
+            window_inspect={"main_window_count": 0, "hud_window_count": 1},
+            timeline=timeline,
+        )
+        client = FakeOrcaClient(
+            tree_by_call=["window Quick Access\n  text 检测到无回显密码框\n  row kinit alice\n"],
+            timeline=timeline,
+        )
+        cases = _sample_hud_cases()[1:3]  # kinit_hud_hides_background_main_window -> plain_echo_blocked
+        cases[0] = dict(cases[0], trigger="window_open_then_tmux_kinit")
+        res = orca_l3.run_terminal_hud_suite(
+            cases=cases,
+            harness_fn=h,
+            orca_client=client,
+        )
+        self.assertEqual(res["status"], "PASS")
+        state_idx = timeline.index("orca:get_app_state")
+        inspect_idx = timeline.index("harness:inspect-windows")
+        press_idx = timeline.index("orca:press_key")
+        self.assertLess(state_idx, inspect_idx)
+        self.assertLess(inspect_idx, press_idx)
+        launch_calls = [c for c in h.calls if c[0] == "launch-app"]
+        self.assertEqual(len(launch_calls), 2)
+        self.assertIn("--mode", launch_calls[1])
+        self.assertEqual(launch_calls[1][launch_calls[1].index("--mode") + 1], "background")
+
+    def test_direct_ssh_remote_kinit_reports_tcc_blocked_when_ax_untrusted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            err_log = Path(tmp) / "termvault.err.log"
+            err_log.write_text(
+                "[INFO] [AppModel] TermVault initialized vaultPath=/tmp/fixture.kdbx axTrusted=false\n",
+                encoding="utf-8",
+            )
+            h = FakeHarnessRunner(preflight_rc=0, run_dir=tmp)
+            client = FakeOrcaClient(
+                get_state_effects=[
+                    orca_l3.OrcaComputerError("no window", command="get-app-state", code="window_not_found")
+                ]
+            )
+            with (
+                mock.patch.object(orca_l3.harness, "_is_prod_termvault_running", return_value=True),
+                mock.patch.object(
+                    orca_l3,
+                    "_safe_wait_for_banner",
+                    return_value="",
+                ),
+            ):
+                res = orca_l3.run_terminal_hud_suite(
+                    cases=[_sample_hud_cases()[3]],
+                    harness_fn=h,
+                    orca_client=client,
+                    manage_prod_app=False,
+                )
+        self.assertEqual(res["status"], "BLOCKED")
+        self.assertEqual(res["exit_code"], 3)
+        self.assertEqual(res["cases"][0]["status"], "BLOCKED")
+        self.assertIn("axTrusted=false", res["cases"][0]["observation"])
+        self.assertIn("--manage-prod-app", res["cases"][0]["observation"])
+        cleanup_calls = [c for c in h.calls if c[0] == "cleanup"]
+        self.assertEqual(len(cleanup_calls), 1)
         self.assertIn("--keep-logs", cleanup_calls[0])
 
 
