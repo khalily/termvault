@@ -14,7 +14,7 @@ cd "$ROOT_DIR"
 
 echo "[worktree-setup] ROOT_DIR=${ROOT_DIR}"
 
-for f in .githooks/pre-commit .githooks/commit-msg scripts/*.sh; do
+for f in .githooks/pre-commit .githooks/commit-msg .githooks/pre-push scripts/*.sh; do
   if [ -f "$f" ]; then
     chmod +x "$f"
   fi

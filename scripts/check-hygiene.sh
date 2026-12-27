@@ -65,6 +65,7 @@ echo "[check-hygiene] 1/7 检查是否存在敏感文件..."
 forbidden_files="$(
   git ls-files --cached --others --exclude-standard \
     | grep -E '(^|/)(\.env(\..+)?|sealed-master\.json|public-keys-cache\.json)$|\.(kdbx|keyx|pem|key|p12|mobileprovision|provisionprofile|sock)$' \
+    | grep -vE '(^|/)\.env(\.[^/]+)?\.(example|sample|template)$' \
     || true
 )"
 if [ -n "$forbidden_files" ]; then
