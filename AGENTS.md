@@ -11,15 +11,20 @@
 
 ## 标准 GitHub Flow 开发闭环
 
-每个开发任务按以下顺序推进，每步满足完成判据后再进入下一步：
+每个开发任务在当前 worktree 按以下顺序连续推进，每步满足完成判据后自动进入下一步（仅在明确标注的交互审批节点暂停等待用户）：
 
 1. **分支隔离**：确认当前位于基于最新 `main` 切出的短期分支 `<type>/<short-slug>`（如 `feat/ssh-confirm-timeout`、`fix/kdbx-merge-history`）；禁止直接向 `main` 提交或推送。
 2. **TDD 实现与变更记录**：核心逻辑改动遵循 Red → Green → Refactor；用户可见的新增、变更、修复或安全更新同步追加到 [`CHANGELOG.md`](CHANGELOG.md) 的 `[Unreleased]` 小节。
-3. **统一门禁与分层验收（L1 / L2 静默 / L3 真机确认）**：运行 **L1** `make check`（涵盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`、`swift test` 与 `test-e2e-unit`），涉及核心或 E2E 同步跑 **L2a** 无头回环（`make e2e-l2-headless` / 兼容别名 `make test-e2e-headless`）；修改构建脚本、`app/Resources/Info.plist` 或发布流程时额外跑 `TERMVAULT_SIGN_IDENTITY=- make build` 校验签名。随后自动运行 `make e2e-select-suite`：
-   - **L2b 后台静默模拟 GUI**：若 `suite != "none"` 且本线程尚未针对当前相关改动快照通过对应套件（或 `all`），自动运行 `make e2e-preflight`——未锁屏且在 Orca 环境下**直接后台静默执行 L2b**（不弹确认卡片；`terminal_hud` 跑 `make e2e-l2-bg-hud`，`app_window` 按 [`.agents/skills/tv-e2e/SKILL.md`](.agents/skills/tv-e2e/SKILL.md) 与 [`e2e/ORCA_L3_PROTOCOL.md`](e2e/ORCA_L3_PROTOCOL.md) 走后台 `orca computer`），仅在 `FAIL` 或 TCC `BLOCKED` 时中断上报；若屏幕已锁定（退出码 `4`），记为 `L2_DEFERRED_LOCKED` 并在回复中注明，不阻塞特性分支迭代。
-   - **L3 真机前台验收（盲区触发 + 测前确认卡片）**：查看 `select-suite` 的 `NEEDS_LIVE_L3`（`needs_live_l3`）。仅当命中模拟测不到的真机盲区（真实 Ghostty AppleScript、AX 读屏、全局热键、真实 `.floating`/`.modalPanel` 焦点交还、签名/TCC/Touch ID 或真机脚本）且本线程未针对当前改动快照验证过真机 L3 时，先简洁列出盲区文件与原因，再通过 **`ask_question` 弹出交互式确认卡片**询问是否运行 `make e2e-l3-live`（`bash scripts/run-live-l3.sh --yes`）；**未经用户确认（或用户主动点击 `orca.yaml` 项目快捷指令 / 调用 `/tv-live-e2e`），严禁擅自运行 `--terminal-backend ghostty`**。若用户暂不运行，记为 `L3_LIVE_DEFERRED_BY_USER`。
-4. **规范提交与合并前门禁**：使用 Conventional Commits 1.0.0（`<type>(<scope>): <imperative summary>`，首行 ≤ 72 字符且结尾不加句号）；本地钩子通过 `make setup-hooks`（或 `./scripts/worktree-setup.sh`）激活。合并前检查：① diff > 200 行或触及安全/权限/密码库核心时，先委派 1 次独立只读 review 审 diff 并修复有效问题；② 重新核对当前相关改动快照（含未提交变更）是否已通过 `select-suite` 对应 **L2b** 套件（未验且未锁屏直接后台静默补跑，不弹卡片）；③ 若 `needs_live_l3 == true` 且尚未通过真机 L3（也未获用户明确豁免），合并前通过 `ask_question` 卡片询问补跑 `make e2e-l3-live` 还是豁免本次合并。
-5. **交付与安装同步**：无 Git Remote 时确认主干干净在 `main` 后执行 `--ff-only` 合并并删已合并短期分支；配置 `origin` 后按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 提 PR（含变更摘要、验证证据、合并风险与安全自检，关联 `Closes #N` / `Refs #N`），待 `PR Title` 与 `Check & Build (macOS)` CI 全绿并完成人工 Review 后 **Squash and merge**。合并改动常驻 App 行为后，提醒或按需运行 `make install` 并用 `make diag-runtime` 核验。
+3. **统一门禁、Review 与分层验收（L1 / L2 静默 / 独立 Review / L3 审批）**：
+   - 运行 **L1** `make check`（涵盖 `scripts/check-hygiene.sh`、`gofmt`、`go vet`、`go test -race`、`swift test` 与 `test-e2e-unit`），涉及核心或 E2E 同步跑 **L2a** 无头回环（`make e2e-l2-headless` / 兼容别名 `make test-e2e-headless`）；修改构建脚本、`app/Resources/Info.plist` 或发布流程时额外跑 `TERMVAULT_SIGN_IDENTITY=- make build` 校验签名。
+   - **独立只读 Review**：diff > 200 行或触及安全/权限/密码库核心时，委派 1 次独立只读 review 审 diff，修复有效问题并复跑受影响门禁。
+   - 自动运行 `make e2e-select-suite`：
+     - **L2b 后台静默模拟 GUI**：若 `suite != "none"` 且本线程尚未针对当前相关改动快照通过对应套件（或 `all`），自动运行 `make e2e-preflight`——未锁屏且在 Orca 环境下**直接后台静默执行 L2b**（不弹确认卡片；`terminal_hud` 跑 `make e2e-l2-bg-hud`，`app_window` 按 [`.agents/skills/tv-e2e/SKILL.md`](.agents/skills/tv-e2e/SKILL.md) 与 [`e2e/ORCA_L3_PROTOCOL.md`](e2e/ORCA_L3_PROTOCOL.md) 走后台 `orca computer`），仅在 `FAIL` 或 TCC `BLOCKED` 时中断上报；若屏幕已锁定（退出码 `4`），记为 `L2_DEFERRED_LOCKED` 并在回复中注明，不阻塞特性分支迭代。
+     - **L3 真机前台验收（审批门控 + 测完自动续跑）**：查看 `select-suite` 的 `NEEDS_LIVE_L3`（`needs_live_l3`）。仅当命中真机盲区（真实 Ghostty AppleScript、AX 读屏、全局热键、真实 `.floating`/`.modalPanel` 焦点交还、签名/TCC/Touch ID 或真机脚本）且本线程未针对当前改动快照验证过真机 L3 时，先简洁列出盲区文件与原因，再通过 **`ask_question` 提交 L3 审批卡片**询问是否运行 `make e2e-l3-live`（`bash scripts/run-live-l3.sh --yes`）；**未经用户审批（或用户主动点击 `orca.yaml` 快捷指令 / 调用 `/tv-live-e2e`），严禁擅自运行 `--terminal-backend ghostty`**。用户审批通过并跑完真机 L3（或明确豁免记为 `L3_LIVE_DEFERRED_BY_USER`）后，**自动继续执行第 4–5 步，不再停顿等待二次确认**。
+4. **合并前门禁收口与直接提交**：开发测试（L1/L2 及必要的真机 L3 或明确豁免）、独立 review 与合并前检查（本地钩子通过 `make setup-hooks` 或 `./scripts/worktree-setup.sh` 激活、核对公开 `user.name`/`user.email` 且暂存区无敏感文件）全部通过后，**直接执行 `git commit`**（Conventional Commits 1.0.0：`<type>(<scope>): <imperative summary>`，首行 ≤ 72 字符且结尾不加句号；缺陷修复在正文注明已证实的根因假设）。
+5. **PR 提交审批、CI 跟踪就绪与一键合并提醒**：
+   - 无 Git Remote 时：确认主干干净在 `main` 后执行 `--ff-only` 合并并删已合并短期分支。
+   - 已配置 `origin` 时：第 4 步提交完成后，立即通过 **`ask_question` 发起提交 PR 审批**（附分支名、commit 列表、拟用 PR 标题与验证结论）。审批通过后，推送分支并按 [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) 创建 PR（含变更摘要、验证证据、合并风险与安全自检，关联 `Closes #N` / `Refs #N`）。PR 创建后自动等待并轮询 CI 与可合并状态（如 `gh pr checks --watch` 与 `mergeStateStatus`），待 `PR Title` 与 `Check & Build (macOS)` 全绿且 PR 状态变为 **Ready** 后，立即提醒用户一键 **Squash and merge**（附 PR 链接与状态摘要；不代为合并）。合并改动常驻 App 行为后，提醒或按需运行 `make install` 并用 `make diag-runtime` 核验。
 
 ## macOS 运行时排障与权限边界
 
