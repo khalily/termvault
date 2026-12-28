@@ -37,9 +37,9 @@ public final class SSHAuthPanelController {
     public func show() {
         if panel == nil {
             let hosting = NSHostingView(rootView: SSHAuthSheetView(model: model))
-            hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 270)
+            hosting.frame = NSRect(x: 0, y: 0, width: 440, height: 315)
             let p = SSHAuthPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 420, height: 270),
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 315),
                 styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
@@ -143,6 +143,12 @@ public struct SSHAuthSheetView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         detailRow("密钥", req.keyTitle)
                         detailRow("指纹", req.fingerprint, monospaced: true)
+                        if let chain = req.callerChain, !chain.isEmpty {
+                            detailRow("调用链", chain.joined(separator: " → "), monospaced: true)
+                        }
+                        if let execPath = req.callerExecPath, !execPath.isEmpty {
+                            detailRow("路径", execPath, monospaced: true)
+                        }
                         detailRow("命令", req.callerCommand.isEmpty ? "pid \(req.callerPID)" : req.callerCommand, monospaced: true)
                     }
                     .padding(10)
@@ -193,7 +199,7 @@ public struct SSHAuthSheetView: View {
                 .padding(18)
             }
         }
-        .frame(width: 420, height: 270)
+        .frame(width: 440, height: 315)
     }
 
     private func detailRow(_ label: String, _ value: String, monospaced: Bool = false) -> some View {
@@ -201,10 +207,11 @@ public struct SSHAuthSheetView: View {
             Text(label)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .leading)
+                .frame(width: 42, alignment: .leading)
             Text(value)
                 .font(.system(size: 11, design: monospaced ? .monospaced : .default))
                 .lineLimit(2)
+                .truncationMode(.middle)
                 .textSelection(.enabled)
         }
     }

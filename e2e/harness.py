@@ -397,14 +397,20 @@ def run_checked(
     )
 
 
-def build_core_binaries() -> Tuple[Path, Path]:
+def build_core_binaries() -> Tuple[Path, Path, Path]:
     bin_dir = CORE_DIR / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     vaultcore = bin_dir / "vaultcore"
     fixture_bin = bin_dir / "tv-e2e-fixture"
+    tv_bin = bin_dir / "tv"
     run_checked(["go", "build", "-o", str(vaultcore), "./cmd/vaultcore"], cwd=CORE_DIR)
     run_checked(["go", "build", "-o", str(fixture_bin), "./cmd/tv-e2e-fixture"], cwd=CORE_DIR)
-    return vaultcore, fixture_bin
+    run_checked(["go", "build", "-o", str(tv_bin), "./cmd/tv"], cwd=CORE_DIR)
+    run_checked(
+        ["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", f"{PROD_BUNDLE_ID}.cli", str(tv_bin)]
+    )
+    run_checked(["/usr/bin/codesign", "--verify", "--strict", str(tv_bin)])
+    return vaultcore, fixture_bin, tv_bin
 
 
 def build_e2e_app(run_dir: Path, vaultcore_bin: Path, release: bool) -> Path:
@@ -851,7 +857,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         tmux_tmpdir.mkdir(parents=True, mode=0o700, exist_ok=True)
 
-        vaultcore_bin, fixture_bin = build_core_binaries()
+        vaultcore_bin, fixture_bin, tv_bin = build_core_binaries()
         app_bundle = ""
         if not args.no_app:
             app_bundle = str(build_e2e_app(run_dir, vaultcore_bin, release=args.release))
@@ -869,6 +875,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "app_name": E2E_APP_NAME,
             "core_bin": str(vaultcore_bin),
             "fixture_bin": str(fixture_bin),
+            "tv_bin": str(tv_bin),
             "wrapper_bin": str(run_dir / "vaultcore-wrapper"),
             "data_dir": str(data_dir),
             "vault_path": str(vault_path),
@@ -947,10 +954,63 @@ def _rpc_call(proc: subprocess.Popen, req_id: int, method: str, params: dict) ->
             return msg.get("result")
 
 
+def _run_tv_with_rpc_auth(
+    proc: subprocess.Popen,
+    tv_bin: str,
+    cli_sock: Path,
+    tv_args: List[str],
+    *,
+    approve: bool,
+    cwd: Optional[Path] = None,
+) -> Tuple[int, str, str, Dict[str, Any]]:
+    """Run real tv CLI while handling vaultcore's reverse auth.cli_request JSON-RPC call."""
+    assert proc.stdin is not None and proc.stdout is not None
+    env = os.environ.copy()
+    env["TERMVAULT_CLI_SOCK"] = str(cli_sock)
+    tv_proc = subprocess.Popen(
+        [tv_bin, *tv_args],
+        cwd=str(cwd) if cwd else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    auth_req_params: Dict[str, Any] = {}
+    deadline = time.monotonic() + 10.0
+    try:
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.1)
+            if ready:
+                raw = proc.stdout.readline()
+                if not raw:
+                    break
+                msg = json.loads(raw.decode("utf-8"))
+                if msg.get("method") == "auth.cli_request":
+                    auth_req_params = msg.get("params") or {}
+                    reply = {"id": msg.get("id"), "result": {"approved": bool(approve)}}
+                    proc.stdin.write((json.dumps(reply) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                    break
+            if tv_proc.poll() is not None:
+                break
+        stdout_b, stderr_b = tv_proc.communicate(timeout=10)
+        return (
+            tv_proc.returncode,
+            stdout_b.decode("utf-8", errors="replace"),
+            stderr_b.decode("utf-8", errors="replace"),
+            auth_req_params,
+        )
+    finally:
+        if tv_proc.poll() is None:
+            tv_proc.kill()
+            tv_proc.wait()
+
+
 def _probe_vaultcore_rpc(run_dir: Path, manifest: Dict[str, Any]) -> None:
     probe_data = run_dir / "probe-data"
     probe_data.mkdir(parents=True, mode=0o700, exist_ok=True)
     run_id = manifest["run_id"]
+    tv_bin = manifest.get("tv_bin") or str(CORE_DIR / "bin" / "tv")
     proc = subprocess.Popen(
         [manifest["core_bin"], "--data-dir", str(probe_data)],
         stdin=subprocess.PIPE,
@@ -958,6 +1018,13 @@ def _probe_vaultcore_rpc(run_dir: Path, manifest: Dict[str, Any]) -> None:
         stderr=subprocess.PIPE,
     )
     try:
+        # 1. Verify initial default zero-trust policies before opening vault.
+        init_status = _rpc_call(proc, 100, "vault.status", {})
+        if init_status.get("sshPolicy") != "always":
+            raise RuntimeError(f"expected initial sshPolicy='always', got {init_status.get('sshPolicy')!r}")
+        if init_status.get("cliPolicy") != "always":
+            raise RuntimeError(f"expected initial cliPolicy='always', got {init_status.get('cliPolicy')!r}")
+
         status = _rpc_call(
             proc,
             1,
@@ -1018,7 +1085,70 @@ def _probe_vaultcore_rpc(run_dir: Path, manifest: Dict[str, Any]) -> None:
         if not archived or not archived.get("inRecycleBin"):
             raise RuntimeError("archived-host missing or not marked inRecycleBin=true")
 
-        print("[probe] vaultcore JSON-RPC unlock, injection plan, TOTP, SSH key, and recycle bin passed")
+        # 2. Direct Python connection to cli.sock: Tier 0 succeeds, Tier 1/2 hard-rejected (A3).
+        cli_sock = probe_data / "cli.sock"
+        py_status = _cli_sock_call(probe_data, {"command": "status"})
+        if not py_status.get("ok"):
+            raise RuntimeError(f"python cli.sock status failed: {py_status}")
+        py_ssh = _cli_sock_call(probe_data, {"command": "ssh-list"})
+        if not py_ssh.get("ok"):
+            raise RuntimeError(f"python cli.sock ssh-list failed: {py_ssh}")
+        for bad_req in (
+            {"command": "list"},
+            {"command": "get", "ref": "bastion-totp", "field": "password"},
+            {"command": "backup"},
+        ):
+            bad_resp = _cli_sock_call(probe_data, bad_req)
+            if bad_resp.get("ok"):
+                raise RuntimeError(f"python direct cli.sock {bad_req['command']} must be hard-rejected")
+            if "untrusted CLI client" not in str(bad_resp.get("error", "")):
+                raise RuntimeError(
+                    f"python direct cli.sock {bad_req['command']} unexpected error: {bad_resp.get('error')}"
+                )
+
+        # 3. cli.set_policy disabled removes cli.sock; always restores cli.sock.
+        st_dis = _rpc_call(proc, 40, "cli.set_policy", {"policy": "disabled"})
+        if st_dis.get("cliPolicy") != "disabled":
+            raise RuntimeError(f"expected cliPolicy='disabled', got {st_dis.get('cliPolicy')!r}")
+        if cli_sock.exists():
+            raise RuntimeError("cli.sock must be removed when cliPolicy='disabled'")
+        st_always = _rpc_call(proc, 41, "cli.set_policy", {"policy": "always"})
+        if st_always.get("cliPolicy") != "always" or not cli_sock.exists():
+            raise RuntimeError("cli.sock was not restored when switching cliPolicy back to 'always'")
+
+        # 4. Real signed tv binary: deny, approve, and block SSH key passphrase export.
+        rc_deny, out_deny, err_deny, req_deny = _run_tv_with_rpc_auth(
+            proc, tv_bin, cli_sock, ["get", "bastion-totp"], approve=False
+        )
+        if rc_deny == 0 or req_deny.get("command") != "get" or req_deny.get("targetTitle") != "bastion-totp":
+            raise RuntimeError(f"tv get deny failed: rc={rc_deny} req={req_deny} err={err_deny}")
+        expected_bastion = derive_secret(run_id, "bastion-totp")
+        if expected_bastion in out_deny or expected_bastion in err_deny:
+            raise RuntimeError("tv get deny leaked secret")
+
+        rc_ok, out_ok, err_ok, req_ok = _run_tv_with_rpc_auth(
+            proc, tv_bin, cli_sock, ["get", "bastion-totp"], approve=True
+        )
+        if rc_ok != 0 or out_ok != expected_bastion:
+            raise RuntimeError(f"tv get approve failed: rc={rc_ok} req={req_ok} err={err_ok}")
+
+        # Relative-path invocation (./tv) must also resolve via live kernel vnode and succeed.
+        tv_path = Path(tv_bin)
+        rc_rel, out_rel, err_rel, _ = _run_tv_with_rpc_auth(
+            proc, "./tv", cli_sock, ["get", "bastion-totp"], approve=True, cwd=tv_path.parent
+        )
+        if rc_rel != 0 or out_rel != expected_bastion:
+            raise RuntimeError(f"relative ./tv get approve failed: rc={rc_rel} err={err_rel}")
+
+        rc_ssh, _, err_ssh, req_ssh = _run_tv_with_rpc_auth(
+            proc, tv_bin, cli_sock, ["get", "deploy-ed25519", "--field", "password"], approve=True
+        )
+        if rc_ssh == 0 or "SSH key passphrase cannot be exported via CLI" not in err_ssh:
+            raise RuntimeError(f"expected SSH passphrase export blocked: rc={rc_ssh} err={err_ssh}")
+        if req_ssh:
+            raise RuntimeError(f"unlocked SSH passphrase block must not prompt auth.cli_request: {req_ssh}")
+
+        print("[probe] vaultcore JSON-RPC unlock, injection plan, TOTP, SSH key, recycle bin, and CLI zero-trust passed")
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -2236,6 +2366,82 @@ def cmd_trigger(args: argparse.Namespace) -> int:
         print(f"SSH_AUTH_TRIGGERED=true pid={proc.pid} case={case['id']} result_file={result_file}")
         return 0
 
+    if trigger in ("window_cli_get_deny", "window_cli_get_approve"):
+        pid = _ensure_window_app_alive(manifest, no_activate=no_activate)
+        if manifest.get("cli_auth_pid"):
+            _kill_pid(manifest.get("cli_auth_pid"), "cli-auth-probe")
+            manifest["cli_auth_pid"] = None
+            save_manifest(run_dir, manifest)
+        result_file = run_dir / "results" / f"cli_auth_{case['id']}.json"
+        result_file.unlink(missing_ok=True)
+        tv_bin = manifest.get("tv_bin") or str(CORE_DIR / "bin" / "tv")
+        sock_path = Path(manifest["data_dir"]) / "cli.sock"
+        err_log = run_dir / "termvault.err.log"
+        log_offset = err_log.stat().st_size if err_log.is_file() else 0
+        baseline_panel_count = 0
+        try:
+            baseline_info = _inspect_onscreen_windows(pid)
+            baseline_panel_count = int(baseline_info.get("panel_window_count", 0))
+        except Exception as exc:
+            sys.stderr.write(f"[trigger] warning: baseline window inspect failed: {exc}\n")
+
+        helper_code = (
+            "import hashlib, json, os, subprocess, sys; "
+            "tv_bin, sock, entry, out_path = sys.argv[1:5]; "
+            "env = os.environ.copy(); env['TERMVAULT_CLI_SOCK'] = sock; "
+            "res = subprocess.run([tv_bin, 'get', entry], env=env, stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60); "
+            "payload = {'ok': res.returncode == 0, 'returncode': res.returncode, "
+            "'stdout_sha256': hashlib.sha256(res.stdout).hexdigest() if res.returncode == 0 else '', "
+            "'error': res.stderr.decode('utf-8', errors='replace').strip()}; "
+            "tmp = out_path + '.tmp'; "
+            "open(tmp, 'w', encoding='utf-8').write(json.dumps(payload)); "
+            "os.replace(tmp, out_path)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", helper_code, tv_bin, str(sock_path), "bastion-totp", str(result_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        manifest["cli_auth_pid"] = proc.pid
+        save_manifest(run_dir, manifest)
+        deadline = time.monotonic() + 6.0
+        sheet_seen = False
+        while time.monotonic() < deadline:
+            if err_log.is_file():
+                with open(err_log, "rb") as fh:
+                    fh.seek(log_offset)
+                    log_chunk = fh.read().decode("utf-8", errors="replace")
+                    if (
+                        "CLI authorization sheet requested" in log_chunk
+                        or "requesting CLI authorization" in log_chunk
+                    ):
+                        sheet_seen = True
+                        break
+            try:
+                win_info = _inspect_onscreen_windows(pid)
+                windows_list = win_info.get("windows") or []
+                if any(int(w.get("layer", 0)) == 8 for w in windows_list if isinstance(w, dict)):
+                    sheet_seen = True
+                    break
+                if int(win_info.get("panel_window_count", 0)) > baseline_panel_count:
+                    sheet_seen = True
+                    break
+                if len(windows_list) >= 2:
+                    sheet_seen = True
+                    break
+            except Exception as exc:
+                sys.stderr.write(f"[trigger] warning: window inspect failed: {exc}\n")
+            if proc.poll() is not None:
+                break
+            time.sleep(0.15)
+        if not sheet_seen:
+            raise RuntimeError(f"CLI authorization sheet did not appear for {case['id']}")
+        print(f"CLI_AUTH_TRIGGERED=true pid={proc.pid} case={case['id']} result_file={result_file}")
+        return 0
+
     if trigger == "window_create_conflict":
         conflict_path = _create_conflict_copy(run_dir, manifest)
         relaunch_args = argparse.Namespace(
@@ -2847,6 +3053,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     need_cli_status = (
         "expect_unlocked" in verify_cfg
         or "expect_ssh_policy" in verify_cfg
+        or "expect_cli_policy" in verify_cfg
     )
     if need_cli_status:
         try:
@@ -2869,6 +3076,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         got = str(cli_status.get("sshPolicy", ""))
         if got != want:
             failures.append(f"expected sshPolicy={want!r}, got {got!r}")
+
+    if "expect_cli_policy" in verify_cfg and cli_status is not None:
+        want = str(verify_cfg["expect_cli_policy"])
+        got = str(cli_status.get("cliPolicy", ""))
+        if got != want:
+            failures.append(f"expected cliPolicy={want!r}, got {got!r}")
 
     if "expect_min_ssh_agent_keys" in verify_cfg or "expect_ssh_agent_key_titles" in verify_cfg:
         try:
@@ -3035,6 +3248,37 @@ def cmd_verify(args: argparse.Namespace) -> int:
             if bool(res_obj.get("ok")) != bool(sign_cfg["ok"]):
                 failures.append(f"ssh-agent-sign expected ok={sign_cfg['ok']}, got {res_obj.get('ok')} ({res_obj.get('error', '')})")
 
+    cli_auth_cfg = verify_cfg.get("expect_cli_auth_result")
+    if cli_auth_cfg:
+        cli_pid = manifest.get("cli_auth_pid")
+        cli_file = run_dir / cli_auth_cfg["file"]
+        deadline = time.monotonic() + min(args.timeout, 10.0)
+        while time.monotonic() < deadline and not cli_file.is_file():
+            time.sleep(0.15)
+        if cli_pid:
+            deadline_wait = time.monotonic() + 2.0
+            while time.monotonic() < deadline_wait:
+                try:
+                    os.kill(int(cli_pid), 0)
+                except OSError:
+                    break
+                time.sleep(0.1)
+        if not cli_file.is_file():
+            failures.append(f"missing cli-auth result file: {cli_auth_cfg['file']}")
+        else:
+            res_obj = json.loads(cli_file.read_text(encoding="utf-8"))
+            if bool(res_obj.get("ok")) != bool(cli_auth_cfg["ok"]):
+                failures.append(
+                    f"cli-auth expected ok={cli_auth_cfg['ok']}, got {res_obj.get('ok')} ({res_obj.get('error', '')})"
+                )
+            elif cli_auth_cfg.get("ok") and cli_auth_cfg.get("secret_label"):
+                want_sha = hashlib.sha256(
+                    derive_secret(manifest["run_id"], cli_auth_cfg["secret_label"]).encode("utf-8")
+                ).hexdigest()
+                got_sha = str(res_obj.get("stdout_sha256", ""))
+                if got_sha != want_sha:
+                    failures.append("cli-auth stdout sha256 did not match expected synthetic secret")
+
     matched_lines: List[str] = []
     for needle in verify_cfg.get("log_must_contain", []):
         if needle not in log_slice:
@@ -3147,6 +3391,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     for key, kind in (
+        ("cli_auth_pid", "cli-auth-probe"),
         ("ssh_sign_pid", "ssh-agent-sign"),
         ("pty_host_pid", "pty-host"),
         ("app_pid", "app"),
@@ -3216,7 +3461,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 else:
                     match.unlink(missing_ok=True)
         if manifest_path.is_file() and not manifest_path.is_symlink() and isinstance(manifest, dict):
-            for key in ("ssh_sign_pid", "pty_host_pid", "app_pid", "kdc_pid", "ssh_pid"):
+            for key in ("cli_auth_pid", "ssh_sign_pid", "pty_host_pid", "app_pid", "kdc_pid", "ssh_pid"):
                 manifest[key] = None
             save_manifest(run_dir, manifest)
         keep_marker = run_dir / ".keep-logs"
@@ -3890,7 +4135,7 @@ def _process_belongs_to_sandbox(pid: int, run_dir: Path, kind: str) -> bool:
     if kind == "kdc":
         if comm != KDC_BIN:
             return False
-    elif kind == "pty-host":
+    elif kind in ("pty-host", "cli-auth-probe"):
         if not Path(comm).name.lower().startswith("python"):
             return False
     elif kind in ("ssh-server", "ssh-agent-sign"):
@@ -3919,6 +4164,9 @@ def _process_belongs_to_sandbox(pid: int, run_dir: Path, kind: str) -> bool:
         return "pty-host" in tokens and _has_flag_value(
             tokens, "--socket", {f"{root}/e2e-terminal.sock" for root in valid_roots}
         )
+    if kind == "cli-auth-probe":
+        expected_socks = {f"{root}/data/cli.sock" for root in valid_roots}
+        return any(tok in expected_socks for tok in tokens)
     if kind == "ssh-server":
         return "ssh-server" in tokens and _has_flag_value(
             tokens, "--ready-file", {f"{root}/ssh-server.ready" for root in valid_roots}
@@ -3952,6 +4200,7 @@ def _sandbox_last_activity(run_dir: Path, manifest: Dict[str, Any]) -> float:
 
 def _sandbox_has_live_bound_process(run_dir: Path, manifest: Dict[str, Any]) -> bool:
     pid_specs = (
+        ("cli_auth_pid", "cli-auth-probe"),
         ("ssh_sign_pid", "ssh-agent-sign"),
         ("pty_host_pid", "pty-host"),
         ("app_pid", "app"),
@@ -4113,6 +4362,7 @@ def _cleanup_orphan_sandbox(
                 if age < stale_seconds and _sandbox_has_live_bound_process(run_dir, manifest):
                     return
                 pid_specs = (
+                    ("cli_auth_pid", "cli-auth-probe"),
                     ("ssh_sign_pid", "ssh-agent-sign"),
                     ("pty_host_pid", "pty-host"),
                     ("app_pid", "app"),

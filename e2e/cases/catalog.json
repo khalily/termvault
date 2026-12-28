@@ -443,21 +443,24 @@
       "cua": {
         "target_app_name": "TermVault E2E",
         "steps": [
-          "点击工具栏「设置」，核对 4 个分区（安全与 Touch ID、Quick Access 快捷键、SSH Agent、iCloud 同步与快照备份）及隔离沙盒路径（不得包含真实 Mobile Documents）",
+          "点击工具栏「设置」，核对 5 个分区（安全与 Touch ID、Quick Access 快捷键、SSH Agent、tv CLI 访问控制、iCloud 同步与快照备份）及隔离沙盒路径（不得包含真实 Mobile Documents）",
           "将自动锁定超时修改为「30 分钟」",
           "将快捷键预设更换为「⌥⌘K」",
           "取消勾选「检测到 Ghostty 密码输入（kinit / sudo / 跳板机）时自动弹出」",
-          "将 SSH Agent 签名授权策略修改为「每次签名都弹出 Touch ID 确认」",
+          "将 SSH Agent 签名授权策略（settings-ssh-policy）先切换为「解锁会话内免重复确认」确认橙色风险提示出现，再切回「每次签名都弹出 Touch ID 确认」写入 tv.sshPolicy=always",
+          "核对 tv CLI 访问控制策略（settings-cli-policy）默认为「每次敏感命令都弹出 Touch ID 确认（推荐）」，先切至「同终端会话 5 分钟内免重复确认」确认出现撤销按钮，再切回「每次敏感命令都弹出 Touch ID 确认（推荐）」写入 tv.cliPolicy=always",
           "点击「立即备份到 iCloud Vault/Backups」，确认备份列表出现新 terminal-*.kdbx，随后点击「完成」关闭设置"
         ]
       },
       "verify": {
         "expect_unlocked": true,
         "expect_ssh_policy": "always",
+        "expect_cli_policy": "always",
         "expect_backup_created": true,
         "expect_defaults": {
           "tv.autoLockMinutes": 30,
           "tv.sshPolicy": "always",
+          "tv.cliPolicy": "always",
           "tv.autoPopOnPasswordPrompt": false
         }
       }
@@ -503,6 +506,51 @@
         "expect_ssh_sign_result": {
           "file": "results/ssh_sign_window_ssh_auth_approve.json",
           "ok": true
+        }
+      }
+    },
+    {
+      "id": "window_cli_auth_deny",
+      "suite": "app_window",
+      "title": "CLI authorization sheet denies tv get when rejected",
+      "tier": "cua_window",
+      "trigger": "window_cli_get_deny",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "等待「CLI 访问授权请求」弹窗出现，核对目标为 bastion-totp 且调用路径以 /tv 结尾",
+          "点击「拒绝」按钮（cli-auth-deny，不要点击 Touch ID）"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_cli_auth_result": {
+          "file": "results/cli_auth_window_cli_auth_deny.json",
+          "ok": false
+        }
+      }
+    },
+    {
+      "id": "window_cli_auth_approve",
+      "suite": "app_window",
+      "title": "CLI authorization sheet approves tv get and returns expected secret",
+      "tier": "cua_window",
+      "trigger": "window_cli_get_approve",
+      "entry": null,
+      "cua": {
+        "target_app_name": "TermVault E2E",
+        "steps": [
+          "等待「CLI 访问授权请求」弹窗出现，核对目标为 bastion-totp 且调用路径以 /tv 结尾",
+          "点击「允许」按钮（cli-auth-approve，不要点击 Touch ID）"
+        ]
+      },
+      "verify": {
+        "expect_unlocked": true,
+        "expect_cli_auth_result": {
+          "file": "results/cli_auth_window_cli_auth_approve.json",
+          "ok": true,
+          "secret_label": "bastion-totp"
         }
       }
     },

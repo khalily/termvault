@@ -56,7 +56,7 @@ public final class VaultCoreClient: @unchecked Sendable {
     private let decoder = JSONDecoder()
 
     public var onSSHAuthRequest: ((SSHAuthRequest) async -> AuthCallbackResponse)?
-    public var onCLIUnlockRequest: ((CLIUnlockRequest) async -> AuthCallbackResponse)?
+    public var onCLIAuthRequest: ((CLIAuthRequest) async -> AuthCallbackResponse)?
     public var onVaultChanged: ((VaultStatus) -> Void)?
 
     public let dataDir: String
@@ -78,7 +78,7 @@ public final class VaultCoreClient: @unchecked Sendable {
         throw VaultCoreError.binaryMissing(bundled)
     }
 
-    public func start() throws {
+    public func start(sshPolicy: String = "always", cliPolicy: String = "always") throws {
         try queue.sync {
             if process?.isRunning == true {
                 return
@@ -87,6 +87,11 @@ public final class VaultCoreClient: @unchecked Sendable {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             proc.arguments = ["--data-dir", dataDir]
+            var env = ProcessInfo.processInfo.environment
+            env["TERMVAULT_BUNDLE_ID"] = TermVaultIdentifiers.bundleID
+            env["TERMVAULT_SSH_POLICY"] = sshPolicy
+            env["TERMVAULT_CLI_POLICY"] = cliPolicy
+            proc.environment = env
 
             let inPipe = Pipe()
             let outPipe = Pipe()
@@ -192,12 +197,12 @@ public final class VaultCoreClient: @unchecked Sendable {
                 let resp = await handler?(req) ?? AuthCallbackResponse(approved: false)
                 self.sendResultResponse(id: id, result: resp)
             }
-        case "auth.cli_unlock":
-            guard let id = id, let req = try? decoder.decode(CLIUnlockRequest.self, from: paramsData) else {
-                sendErrorResponse(id: id, message: "invalid auth.cli_unlock payload")
+        case "auth.cli_request":
+            guard let id = id, let req = try? decoder.decode(CLIAuthRequest.self, from: paramsData) else {
+                sendErrorResponse(id: id, message: "invalid auth.cli_request payload")
                 return
             }
-            let handler = onCLIUnlockRequest
+            let handler = onCLIAuthRequest
             Task {
                 let resp = await handler?(req) ?? AuthCallbackResponse(approved: false)
                 self.sendResultResponse(id: id, result: resp)
@@ -359,5 +364,14 @@ public final class VaultCoreClient: @unchecked Sendable {
         struct Params: Encodable { let policy: String }
         struct Resp: Decodable { let policy: String }
         let _: Resp = try await call("ssh.set_policy", params: Params(policy: policy))
+    }
+
+    public func setCLIPolicy(_ policy: String) async throws -> VaultStatus {
+        struct Params: Encodable { let policy: String }
+        return try await call("cli.set_policy", params: Params(policy: policy))
+    }
+
+    public func revokeCLISessions() async throws -> VaultStatus {
+        try await callEmpty("cli.revoke_sessions")
     }
 }

@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -40,7 +42,10 @@ func sendCLI(req cliRequest) (cliResponse, error) {
 	sock := defaultSocketPath()
 	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
 	if err != nil {
-		return cliResponse{}, fmt.Errorf("无法连接到 TermVault（%s），请先启动 TermVault.app: %w", sock, err)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+			return cliResponse{}, fmt.Errorf("无法连接到 TermVault（%s）：请确认 TermVault.app 已启动，且未在「设置 → tv CLI 访问控制」中关闭 CLI 访问", sock)
+		}
+		return cliResponse{}, fmt.Errorf("无法连接到 TermVault（%s），请检查 TermVault.app 运行状态或 CLI 访问策略: %w", sock, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
@@ -69,12 +74,12 @@ func sendCLI(req cliRequest) (cliResponse, error) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `用法: tv <命令> [参数]
-  tv list [--type password|ssh]        列出条目（不含明文）
-  tv get <条目名|UUID> [--field ...]   获取 password / username / otp（按需自动弹 Touch ID）
+  tv list [--type password|ssh]        列出条目摘要（不含明文，需弹窗/Touch ID 授权）
+  tv get <条目名|UUID> [--field ...]   获取 password / username / otp（每次默认弹 Touch ID 确认，禁止导出 SSH 私钥口令）
   tv ssh-list                          列出受管 SSH 公钥与指纹
-  tv status                            查看锁定与同步状态
-  tv lock                              立即锁定并清空内存密钥
-  tv backup                            立即向 iCloud Vault/Backups 生成快照备份`)
+  tv status                            查看锁定、同步与 CLI 策略状态
+  tv lock                              立即锁定并清空内存密钥及 CLI 临时授权
+  tv backup                            立即向 iCloud Vault/Backups 生成快照备份（需弹窗/Touch ID 授权）`)
 }
 
 func main() {

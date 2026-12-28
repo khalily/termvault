@@ -1533,6 +1533,34 @@ class TestVaultcoreWrapperSandbox(unittest.TestCase):
                 responses[2],
             )
 
+    def test_cli_auth_catalog_and_sandbox_binding(self) -> None:
+        catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+        by_id = {c["id"]: c for c in catalog["cases"]}
+        self.assertEqual(by_id["window_settings_and_backup"]["verify"].get("expect_cli_policy"), "always")
+        self.assertEqual(by_id["window_settings_and_backup"]["verify"]["expect_defaults"].get("tv.cliPolicy"), "always")
+        self.assertIn("window_cli_auth_deny", by_id)
+        self.assertIn("window_cli_auth_approve", by_id)
+        self.assertEqual(by_id["window_cli_auth_deny"]["trigger"], "window_cli_get_deny")
+        self.assertEqual(by_id["window_cli_auth_approve"]["trigger"], "window_cli_get_approve")
+
+        with tempfile.TemporaryDirectory(prefix="tv-cli-bind.") as td:
+            run_dir = Path(td) / "tv-e2e.clibind"
+            run_dir.mkdir()
+            my_uid = os.getuid()
+            sock = f"{run_dir.resolve()}/data/cli.sock"
+
+            def fake_ps(cmd, *_args, **_kwargs):
+                if cmd[-1] == "uid=,comm=":
+                    return mock.Mock(returncode=0, stdout=f"{my_uid} /usr/bin/python3\n", stderr="")
+                return mock.Mock(
+                    returncode=0,
+                    stdout=f"/usr/bin/python3 -B -c helper /repo/core/bin/tv {sock} bastion-totp out.json\n",
+                    stderr="",
+                )
+
+            with mock.patch.object(harness.subprocess, "run", side_effect=fake_ps):
+                self.assertTrue(harness._process_belongs_to_sandbox(888, run_dir, "cli-auth-probe"))
+
 
 if __name__ == "__main__":
     unittest.main()

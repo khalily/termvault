@@ -80,34 +80,48 @@ if [ -n "${TERMVAULT_BUNDLE_ID:-}" ]; then
   plutil -replace CFBundleIdentifier -string "$TERMVAULT_BUNDLE_ID" "$APP_BUNDLE/Contents/Info.plist"
 fi
 
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo 'io.termvault.app')"
+CLI_IDENTIFIER="${BUNDLE_ID}.cli"
+CORE_IDENTIFIER="${BUNDLE_ID}.vaultcore"
+
+sign_artifacts() {
+  local identity="$1"
+  local use_timestamp_none="${2:-0}"
+  if [ "$use_timestamp_none" = "1" ]; then
+    codesign --force --sign "$identity" --timestamp=none --identifier "$CORE_IDENTIFIER" "$APP_BUNDLE/Contents/Helpers/vaultcore"
+    codesign --force --sign "$identity" --timestamp=none --identifier "$CLI_IDENTIFIER" "$BUILD_DIR/tv"
+    codesign --force --sign "$identity" --timestamp=none "$APP_BUNDLE"
+  else
+    codesign --force --sign "$identity" --identifier "$CORE_IDENTIFIER" "$APP_BUNDLE/Contents/Helpers/vaultcore"
+    codesign --force --sign "$identity" --identifier "$CLI_IDENTIFIER" "$BUILD_DIR/tv"
+    codesign --force --sign "$identity" "$APP_BUNDLE"
+  fi
+}
+
 if [ "${TERMVAULT_SIGN_IDENTITY:-}" = "-" ]; then
-  echo "[package-app] 显式指定 ad-hoc 签名 (-)"
-  codesign --force --sign - "$APP_BUNDLE/Contents/Helpers/vaultcore"
-  codesign --force --sign - "$APP_BUNDLE"
+  echo "[package-app] 显式指定 ad-hoc 签名 (-) (cli=${CLI_IDENTIFIER})"
+  sign_artifacts "-" 0
 elif [ -n "${TERMVAULT_SIGN_IDENTITY:-}" ]; then
   SIGN_IDENTITY="$TERMVAULT_SIGN_IDENTITY"
-  echo "[package-app] 签名身份 (环境变量): $SIGN_IDENTITY"
+  echo "[package-app] 签名身份 (环境变量): $SIGN_IDENTITY (cli=${CLI_IDENTIFIER})"
   if security find-identity -v -p codesigning 2>/dev/null | grep -qF "$SIGN_IDENTITY"; then
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE/Contents/Helpers/vaultcore"
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE"
+    sign_artifacts "$SIGN_IDENTITY" 1
   else
     echo "[package-app] 警告: 未找到证书 '$SIGN_IDENTITY'，回退到 ad-hoc 签名" >&2
-    codesign --force --sign - "$APP_BUNDLE/Contents/Helpers/vaultcore"
-    codesign --force --sign - "$APP_BUNDLE"
+    sign_artifacts "-" 0
   fi
 else
   SIGN_IDENTITY="$(detect_signing_identity)"
   if [ -n "$SIGN_IDENTITY" ]; then
-    echo "[package-app] 自动探测签名身份: $SIGN_IDENTITY"
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE/Contents/Helpers/vaultcore"
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP_BUNDLE"
+    echo "[package-app] 自动探测签名身份: $SIGN_IDENTITY (cli=${CLI_IDENTIFIER})"
+    sign_artifacts "$SIGN_IDENTITY" 1
   else
     echo "[package-app] 未探测到本机签名证书（可通过 TERMVAULT_SIGN_IDENTITY 指定），回退到 ad-hoc 签名" >&2
-    codesign --force --sign - "$APP_BUNDLE/Contents/Helpers/vaultcore"
-    codesign --force --sign - "$APP_BUNDLE"
+    sign_artifacts "-" 0
   fi
 fi
 
 echo "[package-app] 校验签名完整性..."
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-echo "[package-app] 完成: $APP_BUNDLE (arch=${TARGET_ARCH})"
+codesign --verify --strict --verbose=2 "$BUILD_DIR/tv"
+echo "[package-app] 完成: $APP_BUNDLE & $BUILD_DIR/tv (arch=${TARGET_ARCH})"

@@ -152,22 +152,32 @@ Host *
 - 支持配置 KeeAgent 选项（允许使用、打开时加载、关闭时移除、使用前确认）；
 - 详情页或 Quick Access 内按 `⌘⇧C` 可直接复制公钥；
 - 可在「**设置 → SSH Agent**」切换签名策略：
-  - `session`（**解锁会话内免重复确认**）
-  - `always`（**每次签名都弹出 Touch ID 确认**）
+  - `always`（**每次签名都弹出 Touch ID 确认**，新装默认推荐）
+  - `session`（**解锁会话内免重复确认**，设置页会显示相应风险提示；已有用户的历史配置会被保留）
+- 签名授权弹窗会展示内核溯源得到的调用进程链与真实可执行路径，帮助识别请求来源。
 
 ---
 
-## 6. `tv` CLI 命令速查
+## 6. `tv` CLI 命令速查与零信任访问控制
 
-`tv` 通过本地 Unix Socket `~/Library/Application Support/TermVault/cli.sock`（可用 `TERMVAULT_CLI_SOCK` 覆盖）与运行中的 `TermVault.app` 通信。若执行 `tv get` 时密码库处于锁定状态，TermVault 会自动弹出解锁请求。
+`tv` 通过本地 Unix Socket `~/Library/Application Support/TermVault/cli.sock`（可用 `TERMVAULT_CLI_SOCK` 覆盖）与运行中的 `TermVault.app` 通信。
+
+### 安全策略（设置 → `tv` CLI 访问控制）
+
+- **仅允许官方签名 `tv` 二进制访问敏感命令**：`vaultcore` 通过内核级 `sysctl` 与代码签名校验调用方身份，所有非 `tv` 进程（如脚本或第三方程序）直连 `list` / `get` / `backup` 一律被硬拒绝。
+- **三种授权策略**：
+  - `always`（**默认推荐**）：每次执行 `list` / `get` / `backup` 均弹出包含操作详情、调用链与真实路径的授权窗口并走 Touch ID / 主密码确认。
+  - `tty_session`（**同终端会话 5 分钟短时授权**）：仅对具备真实 TTY 与交互式 Shell/tmux 祖先的同终端会话生效，5 分钟硬过期不自动续期、60 秒访问超过 5 个不同条目强制重验、无 TTY 后台进程始终弹窗；锁库、换库或点击设置页「撤销全部临时授权」会立即清空。
+  - `disabled`（**关闭 CLI 访问**）：停止监听并删除 `cli.sock`。
+- **SSH 私钥口令保护**：`tv get <ssh条目> --field password` 始终被拒绝，SSH 私钥仅通过内置 SSH Agent 使用。
 
 ```text
-tv list [--type password|ssh]        列出条目（不含明文）
-tv get <条目名|UUID> [--field ...]   获取 password / username / otp（按需自动解锁）
+tv list [--type password|ssh]        列出条目摘要（不含明文，需弹窗/Touch ID 授权）
+tv get <条目名|UUID> [--field ...]   获取 password / username / otp（默认每次弹 Touch ID 确认）
 tv ssh-list                          列出受管 SSH 公钥与指纹
-tv status                            查看锁定状态、库路径、条目数与 Socket 路径
-tv lock                              立即锁定并清空内存密钥
-tv backup                            立即向 Backups/ 生成 0600 快照备份
+tv status                            查看锁定状态、CLI 策略、库路径、条目数与 Socket 路径
+tv lock                              立即锁定并清空内存密钥及 CLI 临时会话授权
+tv backup                            立即向 Backups/ 生成 0600 快照备份（需弹窗/Touch ID 授权）
 ```
 
 常用示例：

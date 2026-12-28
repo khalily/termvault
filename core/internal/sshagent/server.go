@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 
 	"github.com/khalily/termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/peer"
 )
 
 const (
@@ -48,13 +49,15 @@ type CachedPublicKey struct {
 }
 
 type AuthRequest struct {
-	KeyUUID       string `json:"keyUUID"`
-	KeyTitle      string `json:"keyTitle"`
-	Fingerprint   string `json:"fingerprint"`
-	CallerPID     int    `json:"callerPID"`
-	CallerCommand string `json:"callerCommand"`
-	CallerApp     string `json:"callerApp"`
-	VaultLocked   bool   `json:"vaultLocked"`
+	KeyUUID        string   `json:"keyUUID"`
+	KeyTitle       string   `json:"keyTitle"`
+	Fingerprint    string   `json:"fingerprint"`
+	CallerPID      int      `json:"callerPID"`
+	CallerExecPath string   `json:"callerExecPath,omitempty"`
+	CallerCommand  string   `json:"callerCommand"`
+	CallerChain    []string `json:"callerChain,omitempty"`
+	CallerApp      string   `json:"callerApp"`
+	VaultLocked    bool     `json:"vaultLocked"`
 }
 
 type AuthorizeFunc func(ctx context.Context, req AuthRequest) (bool, error)
@@ -89,7 +92,7 @@ type Server struct {
 
 func NewServer(cfg Config) *Server {
 	if cfg.Policy == "" {
-		cfg.Policy = PolicySession
+		cfg.Policy = PolicyAlwaysConfirm
 	}
 	s := &Server{
 		cfg:    cfg,
@@ -279,27 +282,27 @@ func (s *Server) acceptLoop() {
 				continue
 			}
 		}
-		peer, err := InspectPeer(conn)
+		peerInfo, err := peer.InspectConn(conn)
 		if err != nil {
 			log.Printf("[sshagent] rejected peer connection: %v", err)
 			_ = conn.Close()
 			continue
 		}
 		s.wg.Add(1)
-		go func(c net.Conn, p PeerInfo) {
+		go func(c net.Conn, p peer.Info) {
 			defer s.wg.Done()
 			defer c.Close()
 			handler := &connAgent{srv: s, peer: p}
 			if err := agent.ServeAgent(handler, c); err != nil && !errors.Is(err, io.EOF) {
 				log.Printf("[sshagent] session ended (pid=%d): %v", p.PID, err)
 			}
-		}(conn, peer)
+		}(conn, peerInfo)
 	}
 }
 
 type connAgent struct {
 	srv  *Server
-	peer PeerInfo
+	peer peer.Info
 }
 
 func (a *connAgent) List() ([]*agent.Key, error) {
@@ -375,10 +378,15 @@ func (a *connAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Si
 	}
 
 	req := AuthRequest{
-		CallerPID:     a.peer.PID,
-		CallerCommand: a.peer.Command,
-		CallerApp:     a.peer.App,
-		VaultLocked:   !unlocked,
+		CallerPID:      a.peer.PID,
+		CallerExecPath: a.peer.RealExecPath,
+		CallerCommand:  a.peer.Command,
+		CallerChain:    a.peer.ProcessChain,
+		CallerApp:      a.peer.App,
+		VaultLocked:    !unlocked,
+	}
+	if req.CallerExecPath == "" {
+		req.CallerExecPath = a.peer.ExecPath
 	}
 	if foundLoaded {
 		req.KeyUUID = lk.uuid

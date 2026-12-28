@@ -154,22 +154,32 @@ Host *
 - Toggle KeeAgent flags per key: allow use, add at open, remove at close, and confirm before use.
 - Copy public keys directly from the detail view or via `⌘⇧C` in Quick Access.
 - Set the global signing authorization policy in **设置 → SSH Agent**:
-  - `session` (解锁会话内免重复确认) — approve once per unlock session.
-  - `always` (每次签名都弹出 Touch ID 确认) — prompt on every SSH signing operation.
+  - `always` (每次签名都弹出 Touch ID 确认 — **default for new installs**) — prompt on every SSH signing operation.
+  - `session` (解锁会话内免重复确认) — approve once per unlock session (existing user settings are preserved, with an explicit risk notice shown in Settings).
+- Signing approval sheets display the kernel-inspected caller process chain and resolved executable path.
 
 ---
 
-## 6. `tv` CLI Reference
+## 6. `tv` CLI Reference & Zero-Trust Access Control
 
-`tv` communicates with the running `TermVault.app` over the local Unix socket `~/Library/Application Support/TermVault/cli.sock` (override with `TERMVAULT_CLI_SOCK`). If the vault is locked when running `tv get`, TermVault prompts you to unlock via Touch ID or master password.
+`tv` communicates with the running `TermVault.app` over the local Unix socket `~/Library/Application Support/TermVault/cli.sock` (override with `TERMVAULT_CLI_SOCK`).
+
+### Security Model (Settings → `tv` CLI Access Control)
+
+- **Hard rejection of non-`tv` binaries**: `vaultcore` verifies the peer executable path, filesystem permissions, Mach-O header, and code signature via pure-Go kernel `sysctl` calls. Any non-`tv` process attempting `list`, `get`, or `backup` directly over `cli.sock` is hard-rejected without prompting.
+- **Three authorization policies**:
+  - `always` (**default, recommended**): Every `list`, `get`, or `backup` prompts a dedicated authorization sheet showing the caller chain and real executable path, confirmed via Touch ID or master password.
+  - `tty_session` (**5-minute TTY session cache**): Grants a non-renewing 5-minute approval scoped to the same interactive TTY and shell/tmux anchor. Triggers re-authentication if more than 5 unique entries are accessed within 60 seconds, never caches headless (no-TTY) callers, and clears immediately on vault lock/switch or via the Settings revoke button.
+  - `disabled`: Stops listening and removes `cli.sock`.
+- **SSH key passphrase protection**: `tv get <ssh-entry> --field password` is always refused; SSH keys are used exclusively through the built-in SSH Agent.
 
 ```text
-tv list [--type password|ssh]        List entries without exposing secrets
-tv get <name|uuid> [--field ...]     Print password | username | otp (prompts unlock if needed)
+tv list [--type password|ssh]        List entry summaries without secrets (requires approval)
+tv get <name|uuid> [--field ...]     Print password | username | otp (prompts Touch ID by default)
 tv ssh-list                          List managed SSH public keys and fingerprints
-tv status                            Show lock state, vault path, counts, and socket paths
-tv lock                              Lock vault and clear in-memory keys immediately
-tv backup                            Create an immediate 0600 snapshot in Backups/
+tv status                            Show lock state, CLI policy, vault path, counts, and sockets
+tv lock                              Lock vault, clear in-memory keys, and revoke CLI sessions
+tv backup                            Create an immediate 0600 snapshot in Backups/ (requires approval)
 ```
 
 Examples:
