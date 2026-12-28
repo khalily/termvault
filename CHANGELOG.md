@@ -4,11 +4,17 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### 安全
 
-- **加固 `cli.sock` 零信任授权边界**：新增纯 Go 内核级进程溯源与代码签名校验（`core/internal/peer`）及 CLI 授权状态机（`core/internal/cliauth`）。所有非官方 `tv` 二进制直连敏感命令（`list` / `get` / `backup`）在 `vaultcore` 侧一律硬拒绝且不弹窗；禁止通过 `tv get` 导出 SSH 私钥条目的口令；默认策略设为 `always`（每次敏感命令弹窗 + Touch ID 确认，新增 `CLIAuthSheet` 展示调用链与真实路径），设置页同时支持 `disabled`（关闭并删除 `cli.sock`）与 `tty_session`（同交互终端 5 分钟硬 TTL、60 秒超过 5 个唯一条目强制重验、无 TTY 后台进程不走缓存、锁库/换库自动清空及一键撤销）。
+- **加固 `cli.sock` 零信任授权边界**：新增纯 Go 内核级进程溯源与 live-PID 代码签名校验（`core/internal/peer`）及 CLI 授权状态机（`core/internal/cliauth`）。所有非官方 `tv` 二进制直连敏感命令（`list` / `get` / `backup`）在 `vaultcore` 侧一律硬拒绝且不弹窗；禁止通过 `tv get` 导出 SSH 私钥条目的口令；默认策略设为 `always`（每次敏感命令弹窗 + Touch ID 确认，新增 `CLIAuthSheet` 展示调用链与真实路径），设置页同时支持 `disabled`（关闭并删除 `cli.sock`）与 `tty_session`（同交互终端 5 分钟硬 TTL、60 秒超过 5 个唯一条目强制重验、无 TTY 后台进程不走缓存、锁库/换库自动清空及一键撤销）。
 - **SSH Agent 新装默认策略调整为 `always`**：新安装默认每次 SSH 签名均弹出确认与 Touch ID（并在授权窗补充展示调用链与可执行路径），保留已有用户的 `tv.sshPolicy` 配置，并在设置页选择 `session` 时展示风险提示。
-- **统一签名 `tv` CLI 二进制**：`scripts/package-app.sh` 为 `build/tv` 施加与 `TermVault.app` / `vaultcore` 一致的签名与 `<CFBundleIdentifier>.cli` 标识，并执行 `codesign --verify --strict` 校验。
+- **统一签名 `tv` CLI 与 `vaultcore` 二进制**：`scripts/package-app.sh` 为 `build/tv`（`<CFBundleIdentifier>.cli`）与 `vaultcore`（`<CFBundleIdentifier>.vaultcore`）施加一致签名并执行 `codesign --verify --strict` 校验。
+
+### 变更
+
+- 新增本地 `pre-push` 钩子与统一 `pre-merge` 门禁脚本及测试，并将 CI/Release 工作流升级至 `actions/checkout@v7` 与 `actions/setup-go@v7`。
 
 ## [0.1.0] - 2026-12-26
 
@@ -33,5 +39,6 @@
 - 修复 `PasswordEditorSheet` 注入序列预设 `Picker` 重复 `tag`、切换条目未重置密码显隐状态，以及主窗口 TOTP 倒计时未自动刷新的问题。
 - 为删除条目、密码显隐、备注、私钥 PEM 文本区及 Quick Access 关闭按钮补充显式 Accessibility 标签与提示，确保非 `--background` 启动主窗主动前置。
 
-[Unreleased]: https://github.com/khalily/termvault/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/khalily/termvault/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/khalily/termvault/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/khalily/termvault/releases/tag/v0.1.0
