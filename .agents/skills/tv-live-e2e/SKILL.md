@@ -28,3 +28,4 @@ description: Run TermVault real-machine foreground L3 E2E tests in real Ghostty 
      - 逐用例明细表（来自报告）
      - 正式版 `io.termvault.app` 恢复运行确认（`PROD_APP_RUNNING`）
      - 若存在 `manual_checks`，列出仍需人工核对的事项（如物理 Touch ID 或 `make install && make diag-runtime`）
+   - 若本次真机 L3 是在开发闭环中触发且结果为 `PASS`，立即按 [`AGENTS.md`](../../../AGENTS.md) 第 4–5 步自动续跑后续流程（直接提交代码并发起 PR 提交审批），不在此中断等待。
