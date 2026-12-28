@@ -1132,4 +1132,331 @@ final class PromptWatcherTests: XCTestCase {
         wait(for: [detectedSecond], timeout: 2.0)
         XCTAssertEqual(callCount, 2)
     }
+
+    // MARK: - Remote SSH Inside Tmux Detection Regression Tests
+
+    func testDirectRemoteSSHInsideTmuxDetectsKinitWithoutAXCursorOffset() {
+        let rows = makeDirectSSHProcessRows()
+        let focused = FocusedGhosttyTerminal(
+            id: "term-24",
+            tty: "/dev/ttys024",
+            pid: 57260,
+            title: "ssh dev.example.com"
+        )
+
+        let statusBars = [
+            // Default tmux status bar
+            "[0] 0:kinit*                                        \"dev-host\" 19:23 28-Dec-26",
+            // CJK window name in tmux status bar
+            "[0] 0:开发*                                         \"dev-host\" 19:23 28-Dec-26",
+            // Powerline tmux status bar (no [session] or * flag)
+            " 0  0  kinit  1  zsh                            2026-12-28  19:23  dev-host ",
+            // Oh-my-tmux style
+            " ❐ 0 │ 1 kinit* │ 2 zsh                             19:23 │ 28 Dec │ alice │ dev-host ",
+            // Catppuccin rounded pill style
+            " main 0 kinit 1 zsh                           dev-host 19:23 ",
+            // 2-line tmux status bar (primary on line 1, metrics on line 2)
+            "[0] 0:bash*                                         \"dev-host\" 19:23 28-Dec-26\nCPU 12% | MEM 40%",
+            // 2-line tmux status bar (metrics on line 1, primary on line 2)
+            "CPU 12% | MEM 40%\n[0] 0:bash*                                         \"dev-host\" 19:23 28-Dec-26"
+        ]
+
+        for bar in statusBars {
+            let screen = """
+            alice@dev:~$ kinit
+            Password for alice@EXAMPLE.COM:
+
+
+
+
+            \(bar)
+            """
+            let probes = TTYInspectionProbes(
+                scanProcessTable: { rows },
+                isSecureInputActive: { _ in false },
+                readTTYFlags: { tty in tty == "/dev/ttys024" ? (isCanon: false, isEcho: false) : nil },
+                resolveTmuxActivePane: { _ in nil },
+                captureTmuxActivePromptLine: { _ in nil },
+                readAXFocusedTerminalTail: { _ in
+                    // Ghostty returns selectedRange=(0,0) -> cursorUTF16Offset is nil.
+                    AXTerminalTextSnapshot(text: screen, cursorUTF16Offset: nil)
+                }
+            )
+            let snap = TTYInspector.findActivePromptInFrontmostApp(
+                frontAppPID: 14128,
+                frontAppBundleID: GhosttyBridge.bundleIdentifier,
+                frontAppName: "Ghostty",
+                checkRemotePrompt: true,
+                focusedGhostty: focused,
+                probes: probes
+            )
+            XCTAssertNotNil(snap, "expected remote tmux kinit prompt to be detected with status bar: \(bar)")
+            XCTAssertEqual(snap?.terminal.tty, "/dev/ttys024")
+            if case .safePasswordPrompt = snap?.terminal.safety {
+                XCTAssertTrue(snap?.terminal.safety.allowsDirectInjection == true)
+            } else {
+                XCTFail("single-pane remote tmux prompt should be safePasswordPrompt, got \(String(describing: snap?.terminal.safety))")
+            }
+            XCTAssertTrue(snap?.terminal.promptHint?.contains("kinit") == true)
+            XCTAssertTrue(snap?.autoPromptKey?.hasPrefix("direct-ax|/dev/ttys024|57260|") == true)
+
+            // Once kinit exits and returns to shell above the same status bar, prompt must clear!
+            let afterExitScreen = """
+            alice@dev:~$ kinit
+            Password for alice@EXAMPLE.COM:
+            alice@dev:~$
+
+
+
+
+            \(bar)
+            """
+            XCTAssertNil(
+                TTYInspector.extractActivePromptLine(fromScreenText: afterExitScreen, cursorUTF16Offset: nil),
+                "prompt must clear once shell returns above status bar: \(bar)"
+            )
+        }
+
+        // Full scrolled pane (0 blank lines between prompt and status bar).
+        let fullPane = "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n[0] 0:kinit*  \"dev-host\" 19:23 28-Dec-26"
+        XCTAssertEqual(
+            TTYInspector.extractActivePromptLine(fromScreenText: fullPane, cursorUTF16Offset: nil),
+            "Password for alice@EXAMPLE.COM:"
+        )
+    }
+
+    func testDirectRemoteSSHInsideTmuxSplitPanesDetectsPromptAndResets() {
+        // 1. Vertical split: kinit in LEFT pane, active shell in RIGHT pane.
+        let vSplitLeft = """
+        alice@dev:~$ kinit                      │alice@dev:~$ ls
+        Password for alice@EXAMPLE.COM:         │foo bar
+                                                │alice@dev:~$
+                                                │
+                                                │
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        let vSplitLeftMatch = TTYInspector.extractActivePromptMatch(fromScreenText: vSplitLeft, cursorUTF16Offset: nil)
+        XCTAssertEqual(vSplitLeftMatch?.line, "Password for alice@EXAMPLE.COM:")
+        XCTAssertEqual(vSplitLeftMatch?.isUnverifiedSplitPane, true)
+
+        // Verify cursorless multi-pane match downgrades safety banner to yellow .remoteRawSession.
+        let rows = makeDirectSSHProcessRows()
+        let splitSnap = TTYInspector.findActivePromptInFrontmostApp(
+            frontAppPID: 14128,
+            frontAppBundleID: GhosttyBridge.bundleIdentifier,
+            frontAppName: "Ghostty",
+            checkRemotePrompt: true,
+            focusedGhostty: FocusedGhosttyTerminal(id: "term-24", tty: "/dev/ttys024", pid: 57260, title: "ssh dev.example.com"),
+            probes: TTYInspectionProbes(
+                scanProcessTable: { rows },
+                isSecureInputActive: { _ in false },
+                readTTYFlags: { tty in tty == "/dev/ttys024" ? (isCanon: false, isEcho: false) : nil },
+                resolveTmuxActivePane: { _ in nil },
+                captureTmuxActivePromptLine: { _ in nil },
+                readAXFocusedTerminalTail: { _ in AXTerminalTextSnapshot(text: vSplitLeft, cursorUTF16Offset: nil) }
+            )
+        )
+        if case .remoteRawSession = splitSnap?.terminal.safety {
+            XCTAssertTrue(splitSnap?.terminal.safety.allowsDirectInjection == true)
+        } else {
+            XCTFail("cursorless multi-pane split match must downgrade to remoteRawSession, got \(String(describing: splitSnap?.terminal.safety))")
+        }
+
+        // 2. Vertical split: kinit in RIGHT pane, active shell in LEFT pane.
+        let vSplitRight = """
+        alice@dev:~$ ls                         │alice@dev:~$ kinit
+        foo bar                                 │Password for alice@EXAMPLE.COM:
+        alice@dev:~$                            │
+                                                │
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        XCTAssertEqual(
+            TTYInspector.extractActivePromptLine(fromScreenText: vSplitRight, cursorUTF16Offset: nil),
+            "Password for alice@EXAMPLE.COM:"
+        )
+
+        // 3. Vertical split with wrapped prompt in narrow LEFT pane.
+        let vSplitWrapped = """
+        Password for alice@EXAMPLE.             │alice@dev:~$ ls
+        COM:                                    │foo bar
+                                                │alice@dev:~$
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        XCTAssertEqual(
+            TTYInspector.extractActivePromptLine(fromScreenText: vSplitWrapped, cursorUTF16Offset: nil),
+            "Password for alice@EXAMPLE.COM:"
+        )
+
+        // 4. Vertical split with BMP emoji (✅) & CJK in LEFT pane + Starship box prompt (╭─/╰─) in RIGHT pane.
+        let vSplitEmojiAndBox = """
+        ✅ kinit                                │╭─alice@dev ~/work
+        请输入密码：                            │╰─$ ls
+                                                │file.txt
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        XCTAssertEqual(
+            TTYInspector.extractActivePromptLine(fromScreenText: vSplitEmojiAndBox, cursorUTF16Offset: nil),
+            "请输入密码："
+        )
+
+        // 5. Horizontal split: kinit in TOP pane, logs in BOTTOM pane (both bottom and top status bars).
+        let hSplitTop = """
+        alice@dev:~$ kinit
+        Password for alice@EXAMPLE.COM:
+
+
+        ────────────────────────────────────────────────────────────────────────────────
+        alice@dev:~$ tail -f app.log
+        INFO ok
+
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        XCTAssertEqual(
+            TTYInspector.extractActivePromptLine(fromScreenText: hSplitTop, cursorUTF16Offset: nil),
+            "Password for alice@EXAMPLE.COM:"
+        )
+
+        let hSplitStatusTop = """
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        alice@dev:~$ kinit
+        Password for alice@EXAMPLE.COM:
+
+        ────────────────────────────────────────────────────────────────────────────────
+        alice@dev:~$ tail -f app.log
+        INFO ok
+        """
+        XCTAssertEqual(
+            TTYInspector.extractActivePromptLine(fromScreenText: hSplitStatusTop, cursorUTF16Offset: nil),
+            "Password for alice@EXAMPLE.COM:"
+        )
+
+        // 6. Main-vertical mixed split (1 left + 2 stacked right): after kinit exits in LEFT pane,
+        // right-side horizontal divider (`├───`) must NOT slice the left pane and re-expose stale prompt!
+        let mainVerticalCleared = """
+        alice@dev:~$ kinit                      │alice@dev:~$ top
+        Password for alice@EXAMPLE.COM:         │PID USER COMMAND
+        alice@dev:~$ ls                         ├───────────────────────────────────────
+        file1                                   │alice@dev:~$ ls
+        alice@dev:~$                            │foo
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        XCTAssertNil(
+            TTYInspector.extractActivePromptLine(fromScreenText: mainVerticalCleared, cursorUTF16Offset: nil)
+        )
+
+        // 7. Cursor-verified AX offset inside vertical split marks match as verified (not unverified split).
+        let vSplitCursorLine = "Password for alice@EXAMPLE.COM:         │foo bar"
+        let caretInLeftPane = ("Password for alice@EXAMPLE.COM: " as NSString).length
+        let verifiedMatch = TTYInspector.extractActivePromptMatch(
+            fromScreenText: vSplitCursorLine,
+            cursorUTF16Offset: caretInLeftPane
+        )
+        XCTAssertEqual(verifiedMatch?.line, "Password for alice@EXAMPLE.COM:")
+        XCTAssertEqual(verifiedMatch?.isUnverifiedSplitPane, false)
+
+        // 8. After kinit exits in split pane, must return nil.
+        let vSplitCleared = """
+        alice@dev:~$ kinit                      │alice@dev:~$ ls
+        Password for alice@EXAMPLE.COM:         │foo bar
+        alice@dev:~$                            │alice@dev:~$
+                                                │
+        [0] 0:zsh*                                          "dev-host" 19:23 28-Dec-26
+        """
+        XCTAssertNil(
+            TTYInspector.extractActivePromptLine(fromScreenText: vSplitCleared, cursorUTF16Offset: nil)
+        )
+    }
+
+    func testExtractActivePromptLineDoesNotFalsePositiveOnShellPromptsOrTables() {
+        let negatives = [
+            // Powerlevel10k rainbow RPROMPT with powerline arrows + clock right after kinit exits
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n ~/work   main                                    ✔  19:23:05 ",
+            // Powerlevel10k with non-zero exit code + directory path
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n 1  /var/log   main                              19:23:05 ",
+            // Starship prompt with right-side clock
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n❯                                                          19:23:05",
+            // Root prompt with clock before '#'
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\nroot@dev 19:23#",
+            // Fish / custom '>' prompt
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\nhost:/var/log>",
+            // Bracketed log/error/job-PID lines right after password prompt
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n[ERROR] 19:23:05 Authentication failed",
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n[INFO] 401 Unauthorized",
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n[1] 48291",
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n[sudo] 1 incorrect password attempt",
+            // Error printed after wrong password
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\nkinit: Password incorrect",
+            // Short decorative divider after Password: inside single tmux pane
+            "alice@dev:~$ kinit\nPassword for alice@EXAMPLE.COM:\n────────\nLogin complete\n[0] 0:zsh*  \"dev-host\" 19:23 28-Dec-26",
+            // tmux ls output
+            "Password for alice@EXAMPLE.COM:\n0: 1 windows (created Mon Dec 28 19:00:00 2026)",
+            // CLI box table followed by shell prompt
+            """
+            ┌─────────────────────────┬──────────┐
+            │ Password for alice:     │ secret   │
+            └─────────────────────────┴──────────┘
+            alice@dev:~$
+            """
+        ]
+        for screen in negatives {
+            XCTAssertNil(
+                TTYInspector.extractActivePromptLine(fromScreenText: screen, cursorUTF16Offset: nil),
+                "must NOT falsely detect prompt for screen:\n\(screen)"
+            )
+        }
+    }
+
+    func testNestedLocalTmuxRemoteTmuxVerticalSplitDetectsPromptUsingCursorX() throws {
+        // 8-column parseTmuxClientOutput test (includes cursor_x).
+        let output = "/dev/ttys004\t%12\t/dev/ttys008\tssh\t88166\tdev-host\t14\t32\n"
+        let parsed = TTYInspector.parseTmuxClientOutput(output, clientTTY: "/dev/ttys004")
+        XCTAssertEqual(parsed?.cursorY, 14)
+        XCTAssertEqual(parsed?.cursorX, 32)
+
+        guard TTYInspector.findTmuxExecutable() != nil else {
+            throw XCTSkip("tmux not installed")
+        }
+        let socketName = "tv-vsplit-test-\(getpid())"
+        defer {
+            _ = try? TmuxInjector.runTmux(["-L", socketName, "kill-server"])
+        }
+
+        // Simulate an outer local tmux pane displaying a remote vertically-split tmux line
+        // with cursor positioned in the left pane after "Password for alice@EXAMPLE.COM: ".
+        let script = """
+        printf 'alice@dev:~$ kinit                      │alice@dev:~$ ls\\nPassword for alice@EXAMPLE.COM:         │foo bar\\033[2;33H'
+        sleep 10
+        """
+        let startRes = try TmuxInjector.runTmux([
+            "-L", socketName, "-f", "/dev/null", "new-session", "-d", "-s", "s",
+            "-x", "80", "-y", "12", "sh", "-c", script
+        ])
+        XCTAssertEqual(startRes.status, 0, startRes.stderr)
+        usleep(300_000)
+
+        let infoRes = try TmuxInjector.runTmux([
+            "-L", socketName, "list-panes", "-a", "-F", "#{pane_id}\t#{cursor_y}\t#{cursor_x}"
+        ])
+        let parts = infoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        XCTAssertEqual(parts.count, 3)
+        guard parts.count == 3 else { return }
+
+        let matched = TTYInspector.captureTmuxCursorContext(
+            paneID: parts[0],
+            cursorY: Int(parts[1]),
+            cursorX: Int(parts[2]),
+            socketName: socketName
+        )
+        XCTAssertEqual(matched, "Password for alice@EXAMPLE.COM:")
+    }
+
+    func testMatchesRemotePasswordCommandTitleSupportsTmuxSetTitlesFormat() {
+        XCTAssertEqual(TTYInspector.matchesRemotePasswordCommandTitle("0:0:kinit - \"dev.example.com\""), "kinit")
+        XCTAssertEqual(TTYInspector.matchesRemotePasswordCommandTitle("work:2:kpasswd - \"dev\""), "kpasswd")
+        XCTAssertEqual(TTYInspector.matchesRemotePasswordCommandTitle("main:0:passwd"), "passwd")
+        XCTAssertNil(TTYInspector.matchesRemotePasswordCommandTitle("0:0:zsh - \"dev.example.com\""))
+        XCTAssertNil(TTYInspector.matchesRemotePasswordCommandTitle("0:0:vim - \"kinit.go\""))
+        XCTAssertNil(TTYInspector.matchesRemotePasswordCommandTitle("man:1:passwd"))
+        XCTAssertNil(TTYInspector.matchesRemotePasswordCommandTitle("0:-1:kinit"))
+    }
 }

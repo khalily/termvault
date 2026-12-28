@@ -127,7 +127,7 @@ public enum TerminalAccessibilityReader {
 
     public static func readFocusedTerminalTail(
         appPID: pid_t,
-        maxChars: Int = 4096
+        maxChars: Int = 16384
     ) -> AXTerminalTextSnapshot? {
         guard AXIsProcessTrusted(), appPID > 0, maxChars > 0 else {
             return nil

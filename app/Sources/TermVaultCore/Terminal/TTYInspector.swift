@@ -9,6 +9,7 @@ public struct TmuxPaneInfo: Equatable, Sendable {
     public let panePID: Int32
     public let title: String
     public let cursorY: Int?
+    public let cursorX: Int?
 
     public init(
         paneID: String,
@@ -16,7 +17,8 @@ public struct TmuxPaneInfo: Equatable, Sendable {
         currentCommand: String,
         panePID: Int32,
         title: String,
-        cursorY: Int? = nil
+        cursorY: Int? = nil,
+        cursorX: Int? = nil
     ) {
         self.paneID = paneID
         self.paneTTY = paneTTY
@@ -24,6 +26,7 @@ public struct TmuxPaneInfo: Equatable, Sendable {
         self.panePID = panePID
         self.title = title
         self.cursorY = cursorY
+        self.cursorX = cursorX
     }
 }
 
@@ -40,7 +43,7 @@ public struct TTYInspectionProbes: Sendable {
         isSecureInputActive: @escaping @Sendable (pid_t) -> Bool = { TTYInspector.isSecureInputActiveForPID($0) },
         readTTYFlags: @escaping @Sendable (String) -> (isCanon: Bool, isEcho: Bool)? = { TTYInspector.readTTYFlags(ttyPath: $0) },
         resolveTmuxActivePane: @escaping @Sendable (String) -> TmuxPaneInfo? = { TTYInspector.resolveTmuxActivePane(clientTTY: $0) },
-        captureTmuxActivePromptLine: @escaping @Sendable (TmuxPaneInfo) -> String? = { TTYInspector.captureTmuxCursorContext(paneID: $0.paneID, cursorY: $0.cursorY) },
+        captureTmuxActivePromptLine: @escaping @Sendable (TmuxPaneInfo) -> String? = { TTYInspector.captureTmuxCursorContext(paneID: $0.paneID, cursorY: $0.cursorY, cursorX: $0.cursorX) },
         readAXFocusedTerminalTail: @escaping @Sendable (pid_t) -> AXTerminalTextSnapshot? = { TerminalAccessibilityReader.readFocusedTerminalTail(appPID: $0) }
     ) {
         self.scanProcessTable = scanProcessTable
@@ -56,7 +59,7 @@ public struct TTYInspectionProbes: Sendable {
 
 public enum PromptScanOutcome: Equatable, Sendable {
     case detected(DetectedTerminalSnapshot)
-    case detectedAXNeedsFocusResolution(candidates: [ProcessRow], matchedLine: String)
+    case detectedAXNeedsFocusResolution(candidates: [ProcessRow], matchedLine: String, isUnverifiedSplitPane: Bool = false)
     case needsFocusedTerminalFallback(candidates: [ProcessRow])
     case none
 }
@@ -122,6 +125,66 @@ public enum TTYInspector {
         let pattern = #"(?i)(password|passphrase|passcode|verification\s+code|one[- ]time\s+(password|code)|(?:2fa|mfa)\s+code|auth(?:entication|enticator)?\s+code|\botp\b|密码|验证码|动态码)(\s+for\s+[^:\r\n]{1,128})?\s*[:：]\s*$"#
         return try? NSRegularExpression(pattern: pattern)
     }()
+
+    private static let tmuxColonWindowTabRegex: NSRegularExpression? = {
+        let pattern = #"(?:^|[\s\[│|])\d+:[^\s:*#-]*[^\s\d:*#-][^\s:*#│|]{0,31}\*[Z!~M#*-]{0,3}(?=$|[\s│|])"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let tmuxColonSecondaryWindowTabRegex: NSRegularExpression? = {
+        let pattern = #"(?:^|[\s\[│|])\d+:[^\s:*#-]*[^\s\d:*#-][^\s:*#│|]{0,31}[#-][Z!~M#*-]{0,3}(?=$|[\s│|])"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let tmuxSpacedActiveWindowRegex: NSRegularExpression? = {
+        let pattern = #"(?:^|[\s│|❐])\d+\s+[^\s:*#-]*[^\s\d:*#-][^\s:*#│|]{0,31}\*[Z!~M#*-]{0,2}(?=$|[\s│|])"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let tmuxPowerlineWindowTabRegex: NSRegularExpression? = {
+        let pattern = #"(?:^|[\s│|])\d+\s*[│]\s*(?![/~])[^\s:*#-]*[^\s\d:*#-][^\s:*#│|]{0,31}(?=$|[\s│|])"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let tmuxRoundedWindowBadgeRegex: NSRegularExpression? = {
+        let pattern = #"\d+\s+[^\s:*#-]*[^\s\d:*#-][^\s:*#│|]{0,31}"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let tmuxSessionWindowPrefixRegex: NSRegularExpression? = {
+        let pattern = #"^\[(?!(?i:error|warn|warning|info|debug|trace|fatal|sudo)\])[^\]\s]{1,32}\]\s+\d+:(?!\d{2}(?:[:\s]|$))[^\s:*#-]*[^\s\d:*#-][^\s]{0,31}"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let gnuScreenActiveWindowRegex: NSRegularExpression? = {
+        let pattern = #"(?:^|\s)\d+\*\$(?=\s|$)"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let statusBarClockRegex: NSRegularExpression? = {
+        let pattern = #"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static let verticalBorderChars: Set<Character> = [
+        "│", "┃", "║", "├", "┤", "┼", "┣", "┫", "╋", "╠", "╣", "╬"
+    ]
+
+    private static let pureVerticalBorderChars: Set<Character> = [
+        "│", "┃", "║"
+    ]
+
+    private static let horizontalDividerChars: Set<Character> = [
+        "─", "━", "═"
+    ]
+
+    private static let dividerJunctionChars: Set<Character> = [
+        "─", "━", "═", "┬", "┴", "┼", "├", "┤", "┳", "┻", "╋", "╦", "╩", "╬", "╠", "╣", "┣", "┫"
+    ]
+
+    private static let boxCornerChars: Set<Character> = [
+        "┌", "┐", "└", "┘", "┏", "┓", "┗", "┛", "╔", "╗", "╚", "╝", "╭", "╮", "╰", "╯"
+    ]
 
     private static let remotePasswordCommands: Set<String> = [
         "kinit", "kpasswd", "passwd"
@@ -378,13 +441,15 @@ public enum TTYInspector {
                 let pid = Int32(cols[4].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                 let title = cols.count >= 6 ? cols[5] : ""
                 let cursorY = cols.count >= 7 ? Int(cols[6].trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+                let cursorX = cols.count >= 8 ? Int(cols[7].trimmingCharacters(in: .whitespacesAndNewlines)) : nil
                 return TmuxPaneInfo(
                     paneID: cols[1],
                     paneTTY: cols[2],
                     currentCommand: cols[3],
                     panePID: pid,
                     title: title,
-                    cursorY: cursorY
+                    cursorY: cursorY,
+                    cursorX: cursorX
                 )
             }
         }
@@ -396,15 +461,20 @@ public enum TTYInspector {
         let out = runTmuxCommand([
             "list-clients",
             "-F",
-            "#{client_tty}\t#{pane_id}\t#{pane_tty}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}\t#{cursor_y}"
+            "#{client_tty}\t#{pane_id}\t#{pane_tty}\t#{pane_current_command}\t#{pane_pid}\t#{pane_title}\t#{cursor_y}\t#{cursor_x}"
         ])
         return parseTmuxClientOutput(out, clientTTY: clientTTY)
     }
 
     /// Reads only the last 3 non-empty lines of a tmux pane in memory to detect remote SSH password/OTP prompts.
-    public static func captureTmuxLastLines(paneID: String) -> String? {
+    public static func captureTmuxLastLines(paneID: String, socketName: String? = nil) -> String? {
         guard !paneID.isEmpty else { return nil }
-        let out = runTmuxCommand(["capture-pane", "-p", "-t", paneID, "-S", "-4"])
+        var args: [String] = []
+        if let socketName, !socketName.isEmpty {
+            args.append(contentsOf: ["-L", socketName])
+        }
+        args.append(contentsOf: ["capture-pane", "-p", "-t", paneID, "-S", "-4"])
+        let out = runTmuxCommand(args)
         let nonEmpty = out.split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -442,7 +512,399 @@ public enum TTYInspector {
         return nil
     }
 
-    public static func extractActivePromptLine(fromScreenText text: String, cursorUTF16Offset: Int? = nil) -> String? {
+    private static func matchesRegex(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex, !text.isEmpty else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, range: range) != nil
+    }
+
+    private static func looksLikeShellPromptLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("❯") || trimmed.contains("➜") || trimmed.contains("✔") || trimmed.contains("✘") {
+            return true
+        }
+        if let last = trimmed.last {
+            if ["$", "#", "❯", "➜", "λ", ">"].contains(last) {
+                return true
+            }
+            if last == "%" {
+                let prev = trimmed.dropLast().last
+                if prev == nil || prev?.isNumber != true {
+                    return true
+                }
+            }
+        }
+        if trimmed.hasPrefix("~/") || trimmed.contains(" ~/") {
+            return true
+        }
+        return false
+    }
+
+    public static func isTmuxStatusBarLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !matchesPasswordPromptLine(trimmed),
+              !looksLikeShellPromptLine(trimmed) else {
+            return false
+        }
+
+        if matchesRegex(tmuxColonWindowTabRegex, in: trimmed) {
+            return true
+        }
+        if matchesRegex(tmuxRoundedWindowBadgeRegex, in: trimmed) {
+            return true
+        }
+        if matchesRegex(gnuScreenActiveWindowRegex, in: trimmed) {
+            return true
+        }
+
+        let hasMultiplexerDecor = trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("❐")
+            || trimmed.contains("│")
+            || trimmed.contains("|")
+            || trimmed.contains("   ")
+            || matchesRegex(statusBarClockRegex, in: trimmed)
+
+        if matchesRegex(tmuxColonSecondaryWindowTabRegex, in: trimmed) && hasMultiplexerDecor {
+            return true
+        }
+        if matchesRegex(tmuxSpacedActiveWindowRegex, in: trimmed) && hasMultiplexerDecor {
+            return true
+        }
+        if trimmed.contains("❐") && (trimmed.contains("│") || matchesRegex(statusBarClockRegex, in: trimmed)) {
+            return true
+        }
+        if matchesRegex(tmuxPowerlineWindowTabRegex, in: trimmed)
+            && (trimmed.contains("") || trimmed.contains("") || matchesRegex(statusBarClockRegex, in: trimmed)) {
+            return true
+        }
+        if matchesRegex(tmuxSessionWindowPrefixRegex, in: trimmed) && hasMultiplexerDecor {
+            return true
+        }
+        return false
+    }
+
+    private static func isLikelyCustomStatusBarLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !matchesPasswordPromptLine(trimmed),
+              !looksLikeShellPromptLine(trimmed) else {
+            return false
+        }
+        let hasClock = matchesRegex(statusBarClockRegex, in: trimmed)
+        let hasBarStructure = trimmed.contains("   ")
+            || trimmed.contains("│")
+            || trimmed.contains("|")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("")
+        return hasClock && hasBarStructure
+    }
+
+    private static func isLikelySecondaryStatusBarLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !matchesPasswordPromptLine(trimmed),
+              !looksLikeShellPromptLine(trimmed) else {
+            return false
+        }
+        return trimmed.contains("|")
+            || trimmed.contains("│")
+            || trimmed.contains("")
+            || trimmed.contains("")
+            || trimmed.contains("   ")
+            || matchesRegex(statusBarClockRegex, in: trimmed)
+    }
+
+    private static func stripTrailingTmuxStatusBar(from lines: [String]) -> (contentLines: [String], strippedStatusBar: Bool) {
+        var endIdx = lines.count
+        while endIdx > 0 && lines[endIdx - 1].trimmingCharacters(in: .whitespaces).isEmpty {
+            endIdx -= 1
+        }
+        guard endIdx > 0 else { return ([], false) }
+
+        let lastIdx = endIdx - 1
+        var blanksAboveLast = 0
+        var scan = lastIdx - 1
+        while scan >= 0 && lines[scan].trimmingCharacters(in: .whitespaces).isEmpty {
+            blanksAboveLast += 1
+            scan -= 1
+        }
+
+        // Case 1: Bottom line is itself a recognized tmux/multiplexer status bar (or custom bar pinned after >=2 blank lines).
+        if isTmuxStatusBarLine(lines[lastIdx])
+            || (blanksAboveLast >= 2 && isLikelyCustomStatusBarLine(lines[lastIdx])) {
+            var cutIdx = lastIdx
+            // Support 2-line bottom status bars where status-format[0] sits directly above status-format[1].
+            if blanksAboveLast == 0 && cutIdx >= 1 {
+                let aboveLine = lines[cutIdx - 1]
+                if isTmuxStatusBarLine(aboveLine) {
+                    cutIdx -= 1
+                } else if isLikelySecondaryStatusBarLine(aboveLine) {
+                    var blanksAboveSecond = 0
+                    var s2 = cutIdx - 2
+                    while s2 >= 0 && lines[s2].trimmingCharacters(in: .whitespaces).isEmpty {
+                        blanksAboveSecond += 1
+                        s2 -= 1
+                    }
+                    if blanksAboveSecond >= 2 {
+                        cutIdx -= 1
+                    }
+                }
+            }
+            return (Array(lines[0..<cutIdx]), true)
+        }
+
+        // Case 2: 2-line bottom status bar where primary tmux bar is on row H-2 and secondary status line sits directly below on row H-1.
+        if blanksAboveLast == 0 && lastIdx >= 1
+            && isTmuxStatusBarLine(lines[lastIdx - 1])
+            && isLikelySecondaryStatusBarLine(lines[lastIdx]) {
+            return (Array(lines[0..<(lastIdx - 1)]), true)
+        }
+
+        return (Array(lines[0..<endIdx]), false)
+    }
+
+    private static func displayCellWidth(of ch: Character) -> Int {
+        var width = 0
+        for scalar in ch.unicodeScalars {
+            let v = scalar.value
+            if scalar.properties.generalCategory == .nonspacingMark
+                || scalar.properties.generalCategory == .enclosingMark
+                || scalar.properties.generalCategory == .format {
+                continue
+            }
+            if scalar.properties.isEmojiPresentation
+                || (0x1100...0x115F).contains(v)
+                || (0x2329...0x232A).contains(v)
+                || (0x2E80...0x303E).contains(v)
+                || (0x3040...0xA4CF).contains(v)
+                || (0xAC00...0xD7A3).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xFE10...0xFE19).contains(v)
+                || (0xFE30...0xFE6F).contains(v)
+                || (0xFF00...0xFF60).contains(v)
+                || (0xFFE0...0xFFE6).contains(v)
+                || (0x1F300...0x1FAFF).contains(v)
+                || (0x20000...0x3FFFD).contains(v) {
+                width = max(width, 2)
+            } else {
+                width = max(width, 1)
+            }
+        }
+        return width
+    }
+
+    private static func lineDisplayWidth(_ line: String) -> Int {
+        line.reduce(0) { $0 + displayCellWidth(of: $1) }
+    }
+
+    private static func isHorizontalPaneDivider(_ line: String, requiredMinWidth: Int) -> Bool {
+        // Must start at the left edge of the slice with a horizontal divider or junction char
+        // (prevents right-half `├───` in main-vertical splits from slicing across the left pane).
+        guard let first = line.first, dividerJunctionChars.contains(first) else {
+            return false
+        }
+        let trimmedRight = String(line.reversed().drop(while: { $0.isWhitespace }).reversed())
+        let width = lineDisplayWidth(trimmedRight)
+        guard width >= max(16, requiredMinWidth) else { return false }
+
+        var horizCount = 0
+        var allowedCount = 0
+        for ch in trimmedRight {
+            if boxCornerChars.contains(ch) {
+                return false
+            }
+            if horizontalDividerChars.contains(ch) {
+                horizCount += 1
+                allowedCount += 1
+            } else if dividerJunctionChars.contains(ch) || ch.isWhitespace {
+                allowedCount += 1
+            }
+        }
+        guard horizCount >= max(12, requiredMinWidth * 6 / 10) else { return false }
+        return allowedCount * 10 >= trimmedRight.count * 7
+    }
+
+    private static func findVerticalPaneDividerColumns(in lines: [String]) -> [Int] {
+        let nonEmpty = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard nonEmpty.count >= 2, let lastNonEmpty = nonEmpty.last else { return [] }
+        // Fast path: 99% of non-split frames have no vertical border on the last non-empty row.
+        guard lastNonEmpty.contains(where: { verticalBorderChars.contains($0) }) else {
+            return []
+        }
+
+        var countsByCol: [Int: Int] = [:]
+        var lastLineCols = Set<Int>()
+        var cornerDisqualifiedCols = Set<Int>()
+        for (idx, line) in nonEmpty.enumerated() {
+            let isLast = idx == nonEmpty.count - 1
+            var col = 0
+            for ch in line {
+                if boxCornerChars.contains(ch) {
+                    cornerDisqualifiedCols.insert(col)
+                } else if verticalBorderChars.contains(ch) {
+                    countsByCol[col, default: 0] += 1
+                    if isLast {
+                        lastLineCols.insert(col)
+                    }
+                }
+                col += displayCellWidth(of: ch)
+            }
+        }
+
+        let minHits = max(2, (nonEmpty.count + 1) / 2)
+        return countsByCol
+            .filter { col, count in
+                col > 0
+                    && count >= minHits
+                    && lastLineCols.contains(col)
+                    && !cornerDisqualifiedCols.contains(col)
+            }
+            .map(\.key)
+            .sorted()
+    }
+
+    private static func splitLine(_ line: String, atDisplayColumns splitCols: [Int]) -> [String] {
+        guard !splitCols.isEmpty else { return [line] }
+        var segments = Array(repeating: "", count: splitCols.count + 1)
+        var segIdx = 0
+        var col = 0
+        for ch in line {
+            while segIdx < splitCols.count && col > splitCols[segIdx] {
+                segIdx += 1
+            }
+            if segIdx < splitCols.count && col == splitCols[segIdx] && verticalBorderChars.contains(ch) {
+                segIdx += 1
+                col += displayCellWidth(of: ch)
+                continue
+            }
+            segments[segIdx].append(ch)
+            col += displayCellWidth(of: ch)
+        }
+        return segments
+    }
+
+    private static func matchLastNonEmptyLine(in lines: [String]) -> String? {
+        var trimmed = lines
+        while let last = trimmed.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
+            trimmed.removeLast()
+        }
+        guard let lastLine = trimmed.last else { return nil }
+        let prevLine = trimmed.count >= 2 ? trimmed[trimmed.count - 2] : nil
+        return matchCursorLines(previousLine: prevLine, cursorLine: lastLine)
+    }
+
+    private static func extractPromptFromTmuxPaneGrid(_ lines: [String], depth: Int = 0) -> String? {
+        guard depth < 4, !lines.isEmpty else { return nil }
+
+        // 1. Check slice-spanning horizontal pane dividers (starting at col 0 and spanning >=80% of slice width).
+        let maxWidth = lines.reduce(0) { max($0, lineDisplayWidth($1)) }
+        let requiredHorizWidth = max(16, maxWidth * 8 / 10)
+        let horizIndices = lines.indices.filter { isHorizontalPaneDivider(lines[$0], requiredMinWidth: requiredHorizWidth) }
+        if !horizIndices.isEmpty {
+            var bands: [[String]] = []
+            var start = 0
+            for dividerIdx in horizIndices {
+                if dividerIdx > start {
+                    bands.append(Array(lines[start..<dividerIdx]))
+                }
+                start = dividerIdx + 1
+            }
+            if start < lines.count {
+                bands.append(Array(lines[start..<lines.count]))
+            }
+            for band in bands {
+                if let matched = extractPromptFromTmuxPaneGrid(band, depth: depth + 1) {
+                    return matched
+                }
+            }
+            return nil
+        }
+
+        // 2. Check vertical pane dividers spanning this slice.
+        let splitCols = findVerticalPaneDividerColumns(in: lines)
+        if !splitCols.isEmpty {
+            let paneCount = splitCols.count + 1
+            var paneLines = Array(repeating: [String](), count: paneCount)
+            for line in lines {
+                let parts = splitLine(line, atDisplayColumns: splitCols)
+                for i in 0..<paneCount {
+                    paneLines[i].append(parts[i])
+                }
+            }
+            for subPane in paneLines {
+                if let matched = extractPromptFromTmuxPaneGrid(subPane, depth: depth + 1) {
+                    return matched
+                }
+            }
+            return nil
+        }
+
+        // 3. Leaf pane: inspect only its own last non-empty line (and predecessor for wrapped prompts).
+        return matchLastNonEmptyLine(in: lines)
+    }
+
+    private static func matchVerticalSplitCursorLine(
+        previousLine: String?,
+        cursorLine: String,
+        cursorX: Int?
+    ) -> String? {
+        var borderCols: [Int] = []
+        var col = 0
+        for ch in cursorLine {
+            if pureVerticalBorderChars.contains(ch) {
+                borderCols.append(col)
+            }
+            col += displayCellWidth(of: ch)
+        }
+        guard !borderCols.isEmpty else { return nil }
+
+        let currParts = splitLine(cursorLine, atDisplayColumns: borderCols)
+        let prevParts = previousLine.map { splitLine($0, atDisplayColumns: borderCols) }
+
+        if let cursorX, cursorX >= 0 {
+            var segIdx = 0
+            while segIdx < borderCols.count && cursorX > borderCols[segIdx] {
+                segIdx += 1
+            }
+            if segIdx < currParts.count {
+                let prevSeg = (prevParts != nil && segIdx < prevParts!.count) ? prevParts![segIdx] : nil
+                return matchCursorLines(previousLine: prevSeg, cursorLine: currParts[segIdx])
+            }
+        }
+
+        // Without cursorX, reject table-like rows framed by a leading border (`│ cell │`) or box corners.
+        let trimmed = cursorLine.trimmingCharacters(in: .whitespaces)
+        if let first = trimmed.first, pureVerticalBorderChars.contains(first) || boxCornerChars.contains(first) {
+            return nil
+        }
+
+        for idx in 0..<currParts.count {
+            let prevSeg = (prevParts != nil && idx < prevParts!.count) ? prevParts![idx] : nil
+            if let matched = matchCursorLines(previousLine: prevSeg, cursorLine: currParts[idx]) {
+                return matched
+            }
+        }
+        return nil
+    }
+
+    public struct ActivePromptMatch: Equatable, Sendable {
+        public let line: String
+        public let isUnverifiedSplitPane: Bool
+    }
+
+    public static func extractActivePromptMatch(
+        fromScreenText text: String,
+        cursorUTF16Offset: Int? = nil
+    ) -> ActivePromptMatch? {
         if let offset = cursorUTF16Offset, offset > 0, offset <= text.utf16.count {
             let utf16 = text.utf16
             let cursorIdx = utf16.index(utf16.startIndex, offsetBy: offset)
@@ -482,24 +944,54 @@ public enum TTYInspector {
                     .replacingOccurrences(of: "\r", with: "")
             }
 
-            return matchCursorLines(previousLine: prevLine, cursorLine: cursorLine)
+            if let direct = matchCursorLines(previousLine: prevLine, cursorLine: cursorLine) {
+                return ActivePromptMatch(line: direct, isUnverifiedSplitPane: false)
+            }
+            let prefixToCursor = String(decoding: utf16[lineStart..<cursorIdx], as: UTF16.self)
+            let cursorCol = prefixToCursor.reduce(0) { $0 + displayCellWidth(of: $1) }
+            if let splitMatch = matchVerticalSplitCursorLine(previousLine: prevLine, cursorLine: cursorLine, cursorX: cursorCol) {
+                return ActivePromptMatch(line: splitMatch, isUnverifiedSplitPane: false)
+            }
+            return nil
         }
 
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-            lines.removeLast()
+        let allLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var (contentLines, strippedStatusBar) = stripTrailingTmuxStatusBar(from: allLines)
+
+        // Also detect top tmux status bar (`status-position top`) without disturbing single-pane content.
+        var hasTopStatusBar = false
+        if !strippedStatusBar,
+           let firstNonEmptyIdx = contentLines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
+           isTmuxStatusBarLine(contentLines[firstNonEmptyIdx]) {
+            hasTopStatusBar = true
+            contentLines = Array(contentLines[(firstNonEmptyIdx + 1)...])
         }
-        guard let lastLine = lines.last else { return nil }
-        let prevLine = lines.count >= 2 ? lines[lines.count - 2] : nil
-        return matchCursorLines(previousLine: prevLine, cursorLine: lastLine)
+
+        if let direct = matchLastNonEmptyLine(in: contentLines) {
+            return ActivePromptMatch(line: direct, isUnverifiedSplitPane: false)
+        }
+
+        let hasTmuxContext = strippedStatusBar || hasTopStatusBar
+        if hasTmuxContext || !findVerticalPaneDividerColumns(in: contentLines).isEmpty {
+            if let splitMatch = extractPromptFromTmuxPaneGrid(contentLines) {
+                return ActivePromptMatch(line: splitMatch, isUnverifiedSplitPane: true)
+            }
+        }
+
+        return nil
+    }
+
+    public static func extractActivePromptLine(fromScreenText text: String, cursorUTF16Offset: Int? = nil) -> String? {
+        extractActivePromptMatch(fromScreenText: text, cursorUTF16Offset: cursorUTF16Offset)?.line
     }
 
     public static func captureTmuxCursorContext(
         paneID: String,
         cursorY: Int?,
+        cursorX: Int? = nil,
         socketName: String? = nil
     ) -> String? {
         guard !paneID.isEmpty else { return nil }
@@ -518,10 +1010,13 @@ public enum TTYInspector {
             let lines = out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             guard let cursorLine = lines.last else { return nil }
             let prevLine = lines.count >= 2 ? lines[lines.count - 2] : nil
-            return matchCursorLines(previousLine: prevLine, cursorLine: cursorLine)
+            if let direct = matchCursorLines(previousLine: prevLine, cursorLine: cursorLine) {
+                return direct
+            }
+            return matchVerticalSplitCursorLine(previousLine: prevLine, cursorLine: cursorLine, cursorX: cursorX)
         }
 
-        guard let tail = captureTmuxLastLines(paneID: paneID) else { return nil }
+        guard let tail = captureTmuxLastLines(paneID: paneID, socketName: socketName) else { return nil }
         return extractActivePromptLine(fromScreenText: tail, cursorUTF16Offset: nil)
     }
 
@@ -531,6 +1026,18 @@ public enum TTYInspector {
 
         if let direct = matchPasswordCommandSegment(trimmed) {
             return direct
+        }
+
+        // Recognize tmux `set-titles` default format `<session>:<index>:<cmd>` (with optional ` - "<pane_title>"` suffix).
+        let beforeDash = trimmed.range(of: " - ").map { String(trimmed[..<$0.lowerBound]) } ?? trimmed
+        let colonParts = beforeDash.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        if colonParts.count == 3,
+           !colonParts[0].isEmpty,
+           !colonParts[0].contains(" "),
+           !nonCommandTitlePrefixes.contains(colonParts[0].lowercased()),
+           let windowIdx = Int(colonParts[1]), windowIdx >= 0,
+           let matched = matchPasswordCommandSegment(String(colonParts[2])) {
+            return matched
         }
 
         for separator in [": ", " — ", " – ", " - "] {
@@ -716,14 +1223,15 @@ public enum TTYInspector {
 
         if !directRemoteCandidates.isEmpty {
             if let axSnap = probes.readAXFocusedTerminalTail(frontAppPID),
-               let matchedLine = extractActivePromptLine(
+               let promptMatch = extractActivePromptMatch(
                    fromScreenText: axSnap.text,
                    cursorUTF16Offset: axSnap.cursorUTF16Offset
                ) {
                 if directRemoteCandidates.count == 1,
                    let resolved = resolveDetectedAXRemotePrompt(
                        candidates: directRemoteCandidates,
-                       matchedLine: matchedLine,
+                       matchedLine: promptMatch.line,
+                       isUnverifiedSplitPane: promptMatch.isUnverifiedSplitPane,
                        focusedGhostty: nil,
                        frontAppPID: frontAppPID,
                        frontAppBundleID: frontAppBundleID,
@@ -731,7 +1239,11 @@ public enum TTYInspector {
                    ) {
                     return .detected(resolved)
                 }
-                return .detectedAXNeedsFocusResolution(candidates: directRemoteCandidates, matchedLine: matchedLine)
+                return .detectedAXNeedsFocusResolution(
+                    candidates: directRemoteCandidates,
+                    matchedLine: promptMatch.line,
+                    isUnverifiedSplitPane: promptMatch.isUnverifiedSplitPane
+                )
             }
             return .needsFocusedTerminalFallback(candidates: directRemoteCandidates)
         }
@@ -742,6 +1254,7 @@ public enum TTYInspector {
     public static func resolveDetectedAXRemotePrompt(
         candidates: [ProcessRow],
         matchedLine: String,
+        isUnverifiedSplitPane: Bool = false,
         focusedGhostty: FocusedGhosttyTerminal?,
         frontAppPID: pid_t,
         frontAppBundleID: String,
@@ -760,12 +1273,15 @@ public enum TTYInspector {
         let matchedTitleCmd = focusedGhostty.flatMap { matchesRemotePasswordCommandTitle($0.title) }
         let hint = inferPromptHint(matchedLine: matchedLine, remoteCommandTitle: matchedTitleCmd)
         let termID = (focusedGhostty?.tty == chosen.ttyPath ? focusedGhostty?.id : nil) ?? chosen.ttyPath
+        let safety: TerminalSafetyState = isUnverifiedSplitPane
+            ? .remoteRawSession(terminalTitle: title, command: cmd)
+            : .safePasswordPrompt(terminalTitle: title)
         let info = GhosttyTerminalInfo(
             id: termID,
             name: title,
             tty: chosen.ttyPath,
             pid: chosen.pid,
-            safety: .safePasswordPrompt(terminalTitle: title),
+            safety: safety,
             foregroundCommand: cmd,
             tmuxPaneID: nil,
             appBundleID: frontAppBundleID,
@@ -933,10 +1449,11 @@ public enum TTYInspector {
         ) {
         case let .detected(snap):
             return snap
-        case let .detectedAXNeedsFocusResolution(candidates, matchedLine):
+        case let .detectedAXNeedsFocusResolution(candidates, matchedLine, isUnverifiedSplitPane):
             return resolveDetectedAXRemotePrompt(
                 candidates: candidates,
                 matchedLine: matchedLine,
+                isUnverifiedSplitPane: isUnverifiedSplitPane,
                 focusedGhostty: focusedGhostty,
                 frontAppPID: frontAppPID,
                 frontAppBundleID: frontAppBundleID,

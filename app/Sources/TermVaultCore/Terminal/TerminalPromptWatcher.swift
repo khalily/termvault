@@ -103,11 +103,12 @@ public final class TerminalPromptWatcher {
                 switch outcome {
                 case let .detected(detected):
                     resolvedSnap = detected
-                case let .detectedAXNeedsFocusResolution(candidates, matchedLine):
+                case let .detectedAXNeedsFocusResolution(candidates, matchedLine, isUnverifiedSplitPane):
                     let focused = (bid == GhosttyBridge.bundleIdentifier) ? simFocused?() : nil
                     resolvedSnap = TTYInspector.resolveDetectedAXRemotePrompt(
                         candidates: candidates,
                         matchedLine: matchedLine,
+                        isUnverifiedSplitPane: isUnverifiedSplitPane,
                         focusedGhostty: focused,
                         frontAppPID: pid,
                         frontAppBundleID: bid,
@@ -158,13 +159,14 @@ public final class TerminalPromptWatcher {
                 switch outcome {
                 case let .detected(detected):
                     snap = detected
-                case let .detectedAXNeedsFocusResolution(candidates, matchedLine):
+                case let .detectedAXNeedsFocusResolution(candidates, matchedLine, isUnverifiedSplitPane):
                     let focused = (bid == GhosttyBridge.bundleIdentifier)
                         ? GhosttyBridge.focusedTerminalIfAuthorized()
                         : nil
                     snap = TTYInspector.resolveDetectedAXRemotePrompt(
                         candidates: candidates,
                         matchedLine: matchedLine,
+                        isUnverifiedSplitPane: isUnverifiedSplitPane,
                         focusedGhostty: focused,
                         frontAppPID: pid,
                         frontAppBundleID: bid,
