@@ -141,6 +141,11 @@ final class AccessibleControlsTests: XCTestCase {
         XCTAssertEqual(QuickAccessPanelController.panelAccessibilityIdentifier, "termvault.quick-access-hud")
         XCTAssertEqual(SSHAuthPanelController.panelTitle, "SSH 签名授权请求")
         XCTAssertEqual(SSHAuthPanelController.panelAccessibilityIdentifier, "termvault.ssh-auth-panel")
+        XCTAssertEqual(CLIAuthPanelController.panelTitle, "CLI 访问授权请求")
+        XCTAssertEqual(CLIAuthPanelController.panelAccessibilityIdentifier, "termvault.cli-auth-panel")
+
+        XCTAssertEqual(SettingsView.sshPolicyOptions.map(\.value), ["always", "session"])
+        XCTAssertEqual(SettingsView.cliPolicyOptions.map(\.value), ["always", "tty_session", "disabled"])
 
         let labels = SettingsView.quickAccessPresets.map(\.label)
         XCTAssertEqual(labels, [

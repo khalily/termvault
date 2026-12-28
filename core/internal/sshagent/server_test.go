@@ -41,15 +41,23 @@ func TestSSHAgentListCacheSignFlagsAndAuthCallback(t *testing.T) {
 	srv := NewServer(Config{
 		SocketPath: sockPath,
 		CachePath:  cachePath,
-		Policy:     PolicyAlwaysConfirm,
 		Authorize: func(ctx context.Context, req AuthRequest) (bool, error) {
 			authCalls.Add(1)
 			if req.Fingerprint == "" || req.KeyTitle == "" {
 				t.Errorf("incomplete auth request: %+v", req)
 			}
+			if req.CallerExecPath == "" {
+				t.Errorf("expected CallerExecPath in auth request: %+v", req)
+			}
+			if len(req.CallerChain) == 0 {
+				t.Errorf("expected CallerChain in auth request: %+v", req)
+			}
 			return allowSign.Load(), nil
 		},
 	})
+	if srv.Policy() != PolicyAlwaysConfirm {
+		t.Fatalf("expected default policy %q, got %q", PolicyAlwaysConfirm, srv.Policy())
+	}
 	if err := srv.Start(); err != nil {
 		t.Fatalf("srv.Start failed: %v", err)
 	}

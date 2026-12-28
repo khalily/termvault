@@ -63,6 +63,7 @@ public final class AppModel: ObservableObject {
 
     @Published public var autoLockMinutes: Int
     @Published public var sshPolicy: String
+    @Published public var cliPolicy: String
     @Published public var quickAccessCombo: HotKeyCombo
     @Published public var showDockIcon: Bool
     @Published public var autoPopOnPasswordPrompt: Bool
@@ -70,6 +71,7 @@ public final class AppModel: ObservableObject {
     @Published public var toast: ToastMessage?
     @Published public var lastCapturedTerminal: GhosttyTerminalInfo?
     @Published public var activeSSHAuth: SSHAuthRequest?
+    @Published public var activeCLIAuth: CLIAuthRequest?
     @Published public var lockRemainingSeconds: Int?
     @Published public var totpTick: Int = 0
     @Published public var isQuickAccessVisible: Bool = false
@@ -80,26 +82,47 @@ public final class AppModel: ObservableObject {
     private var activePromptKey: String?
     private var previousExternalAppPID: pid_t = 0
     private var sshAuthPreviousAppPID: pid_t = 0
+    private var cliAuthPreviousAppPID: pid_t = 0
     private var quickAccessResignGuard = QuickAccessResignGuard()
 
     // In-memory master password cache ONLY while unlocked for external iCloud reload.
     private var activeMasterPassword: String?
     private var quickAccessController: QuickAccessPanelController?
     private var sshAuthController: SSHAuthPanelController?
+    private var cliAuthController: CLIAuthPanelController?
     private var sshAuthContinuation: CheckedContinuation<AuthCallbackResponse, Never>?
+    private var cliAuthContinuation: CheckedContinuation<AuthCallbackResponse, Never>?
+    private var cliAuthTimeoutTask: Task<Void, Never>?
     private var tickTimer: Timer?
     private var isRefreshingSelectedTOTP = false
     private var toastClearTask: Task<Void, Never>?
 
     public var isUnlocked: Bool { status?.unlocked ?? false }
     public var canRunMainWindowCommands: Bool {
-        isUnlocked && isMainWindowVisible && !isMainSheetOpen && !isQuickAccessVisible && activeSSHAuth == nil
+        isUnlocked && isMainWindowVisible && !isMainSheetOpen && !isQuickAccessVisible && activeSSHAuth == nil && activeCLIAuth == nil
     }
     public var canLockFromMenu: Bool {
-        isUnlocked && activeSSHAuth == nil
+        isUnlocked && activeSSHAuth == nil && activeCLIAuth == nil
     }
     public var touchIDConfigured: Bool { bioStore.isConfigured }
     public var touchIDTier: BiometricTier { bioStore.activeTier }
+
+    nonisolated public static func resolveInitialSSHPolicy(saved: String?) -> String {
+        switch saved?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "session": return "session"
+        case "always": return "always"
+        default: return "always"
+        }
+    }
+
+    nonisolated public static func resolveInitialCLIPolicy(saved: String?) -> String {
+        switch saved?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "disabled": return "disabled"
+        case "always": return "always"
+        case "tty_session": return "tty_session"
+        default: return "always"
+        }
+    }
 
     nonisolated public static func isHotKeyDisabled(
         env: [String: String] = ProcessInfo.processInfo.environment
@@ -130,7 +153,8 @@ public final class AppModel: ObservableObject {
         self.vaultPath = savedVault
         self.keyFilePath = defaults.string(forKey: "tv.keyFilePath") ?? ""
         self.autoLockMinutes = defaults.object(forKey: "tv.autoLockMinutes") as? Int ?? 15
-        self.sshPolicy = defaults.string(forKey: "tv.sshPolicy") ?? "session"
+        self.sshPolicy = Self.resolveInitialSSHPolicy(saved: defaults.string(forKey: "tv.sshPolicy"))
+        self.cliPolicy = Self.resolveInitialCLIPolicy(saved: defaults.string(forKey: "tv.cliPolicy"))
         self.showDockIcon = defaults.object(forKey: "tv.showDockIcon") as? Bool ?? true
         self.autoPopOnPasswordPrompt = defaults.object(forKey: "tv.autoPopOnPasswordPrompt") as? Bool ?? true
         if let comboData = defaults.data(forKey: "tv.quickAccessCombo"),
@@ -155,6 +179,10 @@ public final class AppModel: ObservableObject {
             nonActivatingPresentation: e2eConfig.noActivate
         )
         self.sshAuthController = SSHAuthPanelController(
+            model: self,
+            nonActivatingPresentation: e2eConfig.noActivate
+        )
+        self.cliAuthController = CLIAuthPanelController(
             model: self,
             nonActivatingPresentation: e2eConfig.noActivate
         )
@@ -186,9 +214,9 @@ public final class AppModel: ObservableObject {
             return await self.handleSSHAuthRequest(req)
         }
 
-        core.onCLIUnlockRequest = { [weak self] req in
+        core.onCLIAuthRequest = { [weak self] req in
             guard let self else { return AuthCallbackResponse(approved: false) }
-            return await self.handleCLIUnlockRequest(req)
+            return await self.handleCLIAuthRequest(req)
         }
 
         coordinator.onExternalChange = { [weak self] in
@@ -210,7 +238,7 @@ public final class AppModel: ObservableObject {
 
     private func startEngine() {
         do {
-            try core.start()
+            try core.start(sshPolicy: sshPolicy, cliPolicy: cliPolicy)
         } catch {
             logger.error("Failed starting vaultcore: \(error.localizedDescription, privacy: .public)")
             showToast("核心引擎启动失败: \(error.localizedDescription)", isWarning: true)
@@ -228,10 +256,18 @@ public final class AppModel: ObservableObject {
         configurePromptWatcher()
 
         Task { @MainActor in
-            if let st = try? await core.status() {
+            try? await core.setSSHPolicy(self.sshPolicy)
+            if let st = try? await core.setCLIPolicy(self.cliPolicy) {
+                self.status = st
+            } else if let st = try? await core.status() {
                 self.status = st
             }
-            try? await core.setSSHPolicy(self.sshPolicy)
+        }
+    }
+
+    public func refreshStatus() async {
+        if let st = try? await core.status() {
+            self.status = st
         }
     }
 
@@ -246,7 +282,7 @@ public final class AppModel: ObservableObject {
         }
         promptWatcher.shouldSuppressPolling = { [weak self] in
             guard let self else { return true }
-            return self.isQuickAccessVisible || self.activeSSHAuth != nil
+            return self.isQuickAccessVisible || self.activeSSHAuth != nil || self.activeCLIAuth != nil
         }
         promptWatcher.onPromptDetected = { [weak self] term, promptKey in
             guard let self else { return }
@@ -343,9 +379,43 @@ public final class AppModel: ObservableObject {
     }
 
     public func updateSSHPolicy(_ policy: String) {
-        sshPolicy = policy
-        UserDefaults.standard.set(policy, forKey: "tv.sshPolicy")
-        Task { try? await core.setSSHPolicy(policy) }
+        let resolved = Self.resolveInitialSSHPolicy(saved: policy)
+        sshPolicy = resolved
+        UserDefaults.standard.set(resolved, forKey: "tv.sshPolicy")
+        Task {
+            try? await core.setSSHPolicy(resolved)
+            if let st = try? await core.status() {
+                self.status = st
+            }
+        }
+    }
+
+    public func updateCLIPolicy(_ policy: String) {
+        let resolved = Self.resolveInitialCLIPolicy(saved: policy)
+        cliPolicy = resolved
+        UserDefaults.standard.set(resolved, forKey: "tv.cliPolicy")
+        Task {
+            do {
+                let st = try await core.setCLIPolicy(resolved)
+                self.status = st
+            } catch {
+                logger.error("updateCLIPolicy failed policy=\(resolved, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                showToast("更新 CLI 策略失败: \(error.localizedDescription)", isWarning: true)
+            }
+        }
+    }
+
+    public func revokeCLISessions() {
+        Task {
+            do {
+                let st = try await core.revokeCLISessions()
+                self.status = st
+                showToast("已撤销所有 CLI 临时会话授权")
+            } catch {
+                logger.error("revokeCLISessions failed: \(error.localizedDescription, privacy: .public)")
+                showToast("撤销 CLI 会话失败: \(error.localizedDescription)", isWarning: true)
+            }
+        }
     }
 
     public func updateVaultPath(_ path: String) {
@@ -562,6 +632,12 @@ public final class AppModel: ObservableObject {
         selectedEntryID = nil
         entries = []
         quickAccessController?.hide()
+        if activeCLIAuth != nil || cliAuthContinuation != nil {
+            denyActiveCLIAuth()
+        }
+        if activeSSHAuth != nil || sshAuthContinuation != nil {
+            denyActiveSSHAuth()
+        }
         do {
             status = try await core.lockVault()
         } catch {
@@ -860,6 +936,7 @@ public final class AppModel: ObservableObject {
     public func restoreMainWindowIfParked() {
         quickAccessController?.restoreParkedWindowsFront()
         sshAuthController?.restoreParkedWindowsFront()
+        cliAuthController?.restoreParkedWindowsFront()
     }
 
     public func focusQuickAccessHUD() {
@@ -1156,21 +1233,117 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    private func handleCLIUnlockRequest(_ req: CLIUnlockRequest) async -> AuthCallbackResponse {
-        guard bioStore.isConfigured else {
-            return AuthCallbackResponse(approved: false)
+    private func handleCLIAuthRequest(_ req: CLIAuthRequest) async -> AuthCallbackResponse {
+        // Cancel any stale pending request defensively.
+        if let prev = cliAuthContinuation {
+            cliAuthTimeoutTask?.cancel()
+            cliAuthTimeoutTask = nil
+            prev.resume(returning: AuthCallbackResponse(approved: false))
+            cliAuthContinuation = nil
         }
-        do {
-            let pw = try await bioStore.unlockMasterPassword(reason: "允许终端命令「\(req.command)」读取 TermVault")
+
+        return await withCheckedContinuation { cont in
+            self.cliAuthPreviousAppPID = Self.previousExternalAppPID(
+                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                selfPID: ProcessInfo.processInfo.processIdentifier
+            )
+            self.cliAuthContinuation = cont
+            self.activeCLIAuth = req
+            TVLog.info("AppModel", "CLI authorization sheet requested cmd=\(req.command) locked=\(req.vaultLocked) hasTTY=\(req.hasTTY)")
+            self.cliAuthController?.show()
+            self.cliAuthTimeoutTask?.cancel()
+            self.cliAuthTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 59_000_000_000)
+                guard !Task.isCancelled, let self, self.cliAuthContinuation != nil else { return }
+                TVLog.info("AppModel", "CLI authorization sheet timed out; auto-dismissing")
+                self.denyActiveCLIAuth()
+            }
+            if self.bioStore.isConfigured {
+                Task { @MainActor in
+                    await self.approveActiveCLIAuthWithTouchID()
+                }
+            }
+        }
+    }
+
+    public func approveActiveCLIAuthWithTouchID() async {
+        guard let req = activeCLIAuth, cliAuthContinuation != nil else { return }
+        let actionLabel = req.actionSummary.isEmpty ? "tv \(req.command)" : req.actionSummary
+        if !isUnlocked {
+            do {
+                let pw = try await bioStore.unlockMasterPassword(
+                    reason: "允许 tv CLI 执行「\(actionLabel)」"
+                )
+                guard cliAuthContinuation != nil else { return }
+                let resp = AuthCallbackResponse(
+                    approved: true,
+                    vaultPath: vaultPath,
+                    masterPassword: pw,
+                    keyFilePath: keyFilePath
+                )
+                activeMasterPassword = pw
+                finishCLIAuth(resp)
+            } catch {
+                if cliAuthContinuation != nil {
+                    unlockError = "Touch ID 未通过，可重试或取消"
+                }
+            }
+            return
+        }
+        if bioStore.isBiometryAvailable() {
+            do {
+                try await bioStore.evaluateBiometricsOnly(
+                    reason: "确认允许 tv CLI 执行「\(actionLabel)」"
+                )
+                guard cliAuthContinuation != nil else { return }
+                finishCLIAuth(AuthCallbackResponse(approved: true))
+            } catch {
+                if cliAuthContinuation != nil {
+                    unlockError = "Touch ID 未通过，请点击授权或取消"
+                }
+            }
+        } else {
+            finishCLIAuth(AuthCallbackResponse(approved: true))
+        }
+    }
+
+    public func approveActiveCLIAuthManually(masterPassword: String? = nil) {
+        guard activeCLIAuth != nil, cliAuthContinuation != nil else { return }
+        if !isUnlocked {
+            guard let pw = masterPassword, !pw.isEmpty else {
+                unlockError = "请输入主密码以解锁并授权"
+                return
+            }
             activeMasterPassword = pw
-            return AuthCallbackResponse(
+            finishCLIAuth(AuthCallbackResponse(
                 approved: true,
                 vaultPath: vaultPath,
                 masterPassword: pw,
                 keyFilePath: keyFilePath
-            )
-        } catch {
-            return AuthCallbackResponse(approved: false)
+            ))
+            return
+        }
+        finishCLIAuth(AuthCallbackResponse(approved: true))
+    }
+
+    public func denyActiveCLIAuth() {
+        finishCLIAuth(AuthCallbackResponse(approved: false))
+    }
+
+    private func finishCLIAuth(_ resp: AuthCallbackResponse) {
+        cliAuthTimeoutTask?.cancel()
+        cliAuthTimeoutTask = nil
+        let prevPID = cliAuthPreviousAppPID
+        cliAuthPreviousAppPID = 0
+        unlockError = nil
+        activeCLIAuth = nil
+        cliAuthController?.hide()
+        if prevPID > 0 {
+            reactivateApp(pid: prevPID)
+        }
+        if let cont = cliAuthContinuation {
+            cliAuthContinuation = nil
+            cont.resume(returning: resp)
         }
     }
 

@@ -22,6 +22,7 @@ build-core:
 	@mkdir -p "$(BUILD_DIR)" "$(CORE_DIR)/bin"
 	cd "$(CORE_DIR)" && CGO_ENABLED=0 GOOS=darwin GOARCH="$(GOARCH)" go build -o "$(CORE_DIR)/bin/vaultcore" ./cmd/vaultcore
 	cd "$(CORE_DIR)" && CGO_ENABLED=0 GOOS=darwin GOARCH="$(GOARCH)" go build -o "$(CORE_DIR)/bin/tv" ./cmd/tv
+	codesign --force --sign - --identifier io.termvault.app.cli "$(CORE_DIR)/bin/tv"
 	cp "$(CORE_DIR)/bin/tv" "$(BUILD_DIR)/tv"
 
 build-e2e-fixture:

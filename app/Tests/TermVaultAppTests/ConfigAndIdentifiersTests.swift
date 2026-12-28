@@ -159,4 +159,21 @@ final class ConfigAndIdentifiersTests: XCTestCase {
         XCTAssertNotNil(CreateVaultValidator.validate(path: "/tmp/vault.kdbx", password: "pw1", confirmPassword: "pw2", fileExists: false))
         XCTAssertNil(CreateVaultValidator.validate(path: "/tmp/vault.KDBX", password: "pw", confirmPassword: "pw", fileExists: false))
     }
+
+    func testInitialSSHAndCLIPolicyDefaultsAndPreservation() {
+        // Fresh installs default to "always" for both SSH Agent (A2) and tv CLI (A1).
+        XCTAssertEqual(AppModel.resolveInitialSSHPolicy(saved: nil), "always")
+        XCTAssertEqual(AppModel.resolveInitialSSHPolicy(saved: ""), "always")
+        XCTAssertEqual(AppModel.resolveInitialSSHPolicy(saved: "invalid"), "always")
+        XCTAssertEqual(AppModel.resolveInitialCLIPolicy(saved: nil), "always")
+        XCTAssertEqual(AppModel.resolveInitialCLIPolicy(saved: ""), "always")
+        XCTAssertEqual(AppModel.resolveInitialCLIPolicy(saved: "unknown"), "always")
+
+        // Existing saved user preferences are preserved.
+        XCTAssertEqual(AppModel.resolveInitialSSHPolicy(saved: "session"), "session")
+        XCTAssertEqual(AppModel.resolveInitialSSHPolicy(saved: "always"), "always")
+        XCTAssertEqual(AppModel.resolveInitialCLIPolicy(saved: "disabled"), "disabled")
+        XCTAssertEqual(AppModel.resolveInitialCLIPolicy(saved: "tty_session"), "tty_session")
+        XCTAssertEqual(AppModel.resolveInitialCLIPolicy(saved: "always"), "always")
+    }
 }

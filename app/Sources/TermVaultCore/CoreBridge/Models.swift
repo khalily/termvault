@@ -21,8 +21,13 @@ public struct VaultStatus: Codable, Sendable, Equatable {
     public let managedKeys: [ManagedSSHKey]?
     public let sshPolicy: String
     public let sshSocketPath: String
+    public let cliPolicy: String?
+    public let cliActiveSessions: Int?
     public let cliSocketPath: String
     public let publicKeyCache: String
+
+    public var effectiveCLIPolicy: String { cliPolicy ?? "always" }
+    public var activeCLISessionCount: Int { cliActiveSessions ?? 0 }
 }
 
 public struct EntrySummary: Codable, Identifiable, Sendable, Equatable, Hashable {
@@ -95,15 +100,31 @@ public struct SSHAuthRequest: Codable, Identifiable, Sendable, Equatable {
     public let keyTitle: String
     public let fingerprint: String
     public let callerPID: Int
+    public let callerExecPath: String?
     public let callerCommand: String
+    public let callerChain: [String]?
     public let callerApp: String
     public let vaultLocked: Bool
 
     public var id: String { "\(keyUUID)-\(callerPID)-\(fingerprint)" }
 }
 
-public struct CLIUnlockRequest: Codable, Sendable, Equatable {
+public struct CLIAuthRequest: Codable, Identifiable, Sendable, Equatable {
     public let command: String
+    public let actionSummary: String
+    public let targetTitle: String?
+    public let targetRef: String?
+    public let field: String?
+    public let callerPID: Int
+    public let callerExecPath: String
+    public let callerCommand: String
+    public let callerChain: [String]?
+    public let callerApp: String?
+    public let hasTTY: Bool
+    public let vaultLocked: Bool
+    public let policy: String
+
+    public var id: String { "\(command)-\(callerPID)-\(targetRef ?? "")-\(field ?? "")" }
 }
 
 public struct AuthCallbackResponse: Codable, Sendable {

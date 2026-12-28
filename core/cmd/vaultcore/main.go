@@ -21,19 +21,26 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/khalily/termvault/core/internal/cliauth"
 	"github.com/khalily/termvault/core/internal/kdbx"
 	"github.com/khalily/termvault/core/internal/mem"
+	"github.com/khalily/termvault/core/internal/peer"
 	"github.com/khalily/termvault/core/internal/rpc"
 	"github.com/khalily/termvault/core/internal/sshagent"
 )
 
 type Engine struct {
-	mu       sync.Mutex
-	store    *kdbx.VaultStore
-	agentSrv *sshagent.Server
-	conn     *rpc.Conn
-	dataDir  string
+	mu          sync.Mutex
+	store       *kdbx.VaultStore
+	agentSrv    *sshagent.Server
+	cliAuth     *cliauth.Manager
+	cliPromptFn cliauth.PromptFunc
+	conn        *rpc.Conn
+	dataDir     string
+
+	cliSrvMu sync.Mutex
 	cliLn    net.Listener
+	cliCtx   context.Context
 }
 
 func defaultDataDir() string {
@@ -71,18 +78,26 @@ func (e *Engine) syncSSHKeysFromStoreLocked() error {
 func (e *Engine) statusPayload() map[string]any {
 	total, pwCount, sshCount := e.store.Stats()
 	managed := e.agentSrv.ManagedKeys()
+	cliPolicy := cliauth.PolicyAlways
+	cliSessions := 0
+	if e.cliAuth != nil {
+		cliPolicy = e.cliAuth.Policy()
+		cliSessions = e.cliAuth.ActiveSessionCount()
+	}
 	return map[string]any{
-		"unlocked":       e.store.IsUnlocked(),
-		"vaultPath":      e.store.Path(),
-		"databaseName":   e.store.DatabaseName(),
-		"totalCount":     total,
-		"passwordCount":  pwCount,
-		"sshKeyCount":    sshCount,
-		"managedKeys":    managed,
-		"sshPolicy":      e.agentSrv.Policy(),
-		"sshSocketPath":  filepath.Join(e.dataDir, "ssh-agent.sock"),
-		"cliSocketPath":  filepath.Join(e.dataDir, "cli.sock"),
-		"publicKeyCache": filepath.Join(e.dataDir, "public-keys-cache.json"),
+		"unlocked":          e.store.IsUnlocked(),
+		"vaultPath":         e.store.Path(),
+		"databaseName":      e.store.DatabaseName(),
+		"totalCount":        total,
+		"passwordCount":     pwCount,
+		"sshKeyCount":       sshCount,
+		"managedKeys":       managed,
+		"sshPolicy":         e.agentSrv.Policy(),
+		"sshSocketPath":     filepath.Join(e.dataDir, "ssh-agent.sock"),
+		"cliPolicy":         cliPolicy,
+		"cliActiveSessions": cliSessions,
+		"cliSocketPath":     filepath.Join(e.dataDir, "cli.sock"),
+		"publicKeyCache":    filepath.Join(e.dataDir, "public-keys-cache.json"),
 	}
 }
 
@@ -152,32 +167,39 @@ func (e *Engine) handleSSHAuthorize(ctx context.Context, req sshagent.AuthReques
 	return e.store.IsUnlocked(), nil
 }
 
-func (e *Engine) requestUIUnlockForCLI(ctx context.Context, commandSummary string) error {
-	if e.store.IsUnlocked() {
-		return nil
-	}
+func (e *Engine) authorizeCLIRequest(ctx context.Context, req cliauth.AuthRequest) (bool, error) {
 	if e.conn == nil {
-		return kdbx.ErrLocked
+		return false, errors.New("UI bridge not connected")
 	}
+	log.Printf("[vaultcore] requesting CLI authorization cmd=%s target=%q field=%q pid=%d exec=%q app=%q tty=%v locked=%v policy=%s",
+		req.Command, req.TargetTitle, req.Field, req.CallerPID, req.CallerExecPath, req.CallerApp, req.HasTTY, req.VaultLocked, req.Policy)
+
+	authCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
 	var resp authCallbackResponse
-	if err := e.conn.Call(ctx, "auth.cli_unlock", map[string]string{"command": commandSummary}, &resp); err != nil {
-		return err
+	if err := e.conn.Call(authCtx, "auth.cli_request", req, &resp); err != nil {
+		return false, err
 	}
 	if !resp.Approved {
-		return errors.New("unlock denied by user")
+		return false, nil
 	}
 	if !e.store.IsUnlocked() && resp.MasterPass != "" {
 		pass := []byte(resp.MasterPass)
 		defer mem.ZeroBytes(pass)
-		if err := e.unlockInternal(resp.VaultPath, string(pass), resp.KeyFilePath); err != nil {
-			return err
+		vaultPath := resp.VaultPath
+		if vaultPath == "" {
+			vaultPath = e.store.Path()
+		}
+		if err := e.unlockInternal(vaultPath, string(pass), resp.KeyFilePath); err != nil {
+			return false, fmt.Errorf("unlock vault during CLI authorization: %w", err)
 		}
 		_ = e.conn.Notify("event.vault_changed", e.statusPayload())
 	}
 	if !e.store.IsUnlocked() {
-		return kdbx.ErrLocked
+		return false, kdbx.ErrLocked
 	}
-	return nil
+	return true, nil
 }
 
 var tokenRegex = regexp.MustCompile(`(?i)\{(PASSWORD|USERNAME|TOTP|ENTER|TAB|DELAY\s+\d+)\}`)
@@ -258,9 +280,13 @@ func (e *Engine) registerHandlers() {
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("invalid vault.open params: %w", err)
 		}
+		prevPath := e.store.Path()
 		if err := e.unlockInternal(p.Path, p.Password, p.KeyFilePath); err != nil {
 			log.Printf("[vaultcore] vault.open failed path=%s: %v", p.Path, err)
 			return nil, err
+		}
+		if e.cliAuth != nil && prevPath != "" && prevPath != p.Path {
+			e.cliAuth.RevokeAllSessions()
 		}
 		return e.statusPayload(), nil
 	})
@@ -279,6 +305,9 @@ func (e *Engine) registerHandlers() {
 			log.Printf("[vaultcore] vault.create failed path=%s: %v", p.Path, err)
 			return nil, err
 		}
+		if e.cliAuth != nil {
+			e.cliAuth.RevokeAllSessions()
+		}
 		return e.statusPayload(), nil
 	})
 
@@ -287,6 +316,9 @@ func (e *Engine) registerHandlers() {
 		e.store.Lock()
 		e.agentSrv.Lock()
 		e.mu.Unlock()
+		if e.cliAuth != nil {
+			e.cliAuth.RevokeAllSessions()
+		}
 		log.Printf("[vaultcore] vault locked")
 		return e.statusPayload(), nil
 	})
@@ -614,6 +646,40 @@ func (e *Engine) registerHandlers() {
 			"managedKeys": e.agentSrv.ManagedKeys(),
 		}, nil
 	})
+
+	c.Handle("cli.set_policy", func(_ context.Context, params json.RawMessage) (any, error) {
+		var p struct {
+			Policy string `json:"policy"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, fmt.Errorf("invalid cli.set_policy params: %w", err)
+		}
+		if err := e.setCLIPolicy(p.Policy); err != nil {
+			return nil, err
+		}
+		return e.statusPayload(), nil
+	})
+
+	c.Handle("cli.revoke_sessions", func(_ context.Context, _ json.RawMessage) (any, error) {
+		if e.cliAuth != nil {
+			e.cliAuth.RevokeAllSessions()
+		}
+		log.Printf("[vaultcore] revoked all temporary CLI TTY sessions")
+		status := e.statusPayload()
+		if e.conn != nil {
+			_ = e.conn.Notify("event.vault_changed", status)
+		}
+		return status, nil
+	})
+
+	c.Handle("cli.status", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return map[string]any{
+			"policy":         e.cliAuth.Policy(),
+			"activeSessions": e.cliAuth.ActiveSessionCount(),
+			"socketPath":     filepath.Join(e.dataDir, "cli.sock"),
+			"listening":      e.isCLIListening(),
+		}, nil
+	})
 }
 
 func base64Pub(pub interface{ Marshal() []byte }) string {
@@ -662,7 +728,57 @@ type cliResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
+func (e *Engine) isCLIListening() bool {
+	e.cliSrvMu.Lock()
+	defer e.cliSrvMu.Unlock()
+	return e.cliLn != nil
+}
+
+func (e *Engine) setCLIPolicy(policy string) error {
+	if e.cliAuth == nil {
+		return errors.New("CLI auth manager not initialized")
+	}
+	e.cliSrvMu.Lock()
+	if err := e.cliAuth.SetPolicy(policy); err != nil {
+		e.cliSrvMu.Unlock()
+		return err
+	}
+	var startErr error
+	if policy == cliauth.PolicyDisabled {
+		e.stopCLIServerLocked()
+	} else {
+		ctx := e.cliCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		startErr = e.startCLIServerLocked(ctx)
+	}
+	listening := e.cliLn != nil
+	effectivePolicy := e.cliAuth.Policy()
+	e.cliSrvMu.Unlock()
+	if startErr != nil {
+		return fmt.Errorf("start CLI server: %w", startErr)
+	}
+	log.Printf("[vaultcore] CLI policy updated policy=%s listening=%v", effectivePolicy, listening)
+	if e.conn != nil {
+		_ = e.conn.Notify("event.vault_changed", e.statusPayload())
+	}
+	return nil
+}
+
 func (e *Engine) startCLIServer(ctx context.Context) error {
+	e.cliSrvMu.Lock()
+	defer e.cliSrvMu.Unlock()
+	return e.startCLIServerLocked(ctx)
+}
+
+func (e *Engine) startCLIServerLocked(ctx context.Context) error {
+	if ctx != nil {
+		e.cliCtx = ctx
+	}
+	if e.cliLn != nil {
+		return nil
+	}
 	sockPath := filepath.Join(e.dataDir, "cli.sock")
 	if err := os.MkdirAll(e.dataDir, 0o700); err != nil {
 		return err
@@ -674,33 +790,95 @@ func (e *Engine) startCLIServer(ctx context.Context) error {
 	}
 	if err := os.Chmod(sockPath, 0o600); err != nil {
 		_ = ln.Close()
+		_ = os.Remove(sockPath)
 		return err
 	}
 	e.cliLn = ln
+	loopCtx := e.cliCtx
+	if loopCtx == nil {
+		loopCtx = context.Background()
+	}
 	log.Printf("[vaultcore] CLI server listening on %s", sockPath)
 
-	go func() {
+	go func(listener net.Listener) {
 		for {
-			conn, err := ln.Accept()
+			conn, err := listener.Accept()
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
 				continue
 			}
-			peer, err := sshagent.InspectPeer(conn)
+			peerInfo, err := peer.InspectConn(conn)
 			if err != nil {
 				log.Printf("[vaultcore] rejected CLI peer: %v", err)
 				_ = conn.Close()
 				continue
 			}
-			go e.handleCLIConn(ctx, conn, peer)
+			go e.handleCLIConn(loopCtx, conn, peerInfo)
 		}
-	}()
+	}(ln)
 	return nil
 }
 
-func (e *Engine) handleCLIConn(ctx context.Context, conn net.Conn, peer sshagent.PeerInfo) {
+func (e *Engine) stopCLIServer() {
+	e.cliSrvMu.Lock()
+	defer e.cliSrvMu.Unlock()
+	e.stopCLIServerLocked()
+}
+
+func (e *Engine) stopCLIServerLocked() {
+	if e.cliLn != nil {
+		_ = e.cliLn.Close()
+		e.cliLn = nil
+	}
+	sockPath := filepath.Join(e.dataDir, "cli.sock")
+	_ = os.Remove(sockPath)
+	log.Printf("[vaultcore] CLI server stopped and removed %s", sockPath)
+}
+
+func (e *Engine) peekEntrySummary(ref string) (kdbx.EntrySummary, bool) {
+	if !e.store.IsUnlocked() {
+		return kdbx.EntrySummary{}, false
+	}
+	uuidStr, err := e.store.FindEntryUUID(ref)
+	if err != nil {
+		return kdbx.EntrySummary{}, false
+	}
+	entries, err := e.store.ListEntries(false)
+	if err != nil {
+		return kdbx.EntrySummary{}, false
+	}
+	for _, en := range entries {
+		if en.UUID == uuidStr {
+			return en, true
+		}
+	}
+	return kdbx.EntrySummary{}, false
+}
+
+func (e *Engine) cliPromptFunc() cliauth.PromptFunc {
+	if e.cliPromptFn != nil {
+		return e.cliPromptFn
+	}
+	return e.authorizeCLIRequest
+}
+
+func logCLIAudit(cmd, target, field string, p peer.Info, policy string, decision cliauth.Decision, reason string) {
+	execPath := p.RealExecPath
+	if execPath == "" {
+		execPath = p.ExecPath
+	}
+	if reason != "" {
+		log.Printf("[vaultcore][cli-audit] cmd=%s target=%q field=%q pid=%d exec=%q app=%q tty=%v policy=%s decision=%s reason=%q",
+			cmd, target, field, p.PID, execPath, p.App, p.HasTTY, policy, decision, reason)
+		return
+	}
+	log.Printf("[vaultcore][cli-audit] cmd=%s target=%q field=%q pid=%d exec=%q app=%q tty=%v policy=%s decision=%s",
+		cmd, target, field, p.PID, execPath, p.App, p.HasTTY, policy, decision)
+}
+
+func (e *Engine) handleCLIConn(ctx context.Context, conn net.Conn, peerInfo peer.Info) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
 	scanner := bufio.NewScanner(conn)
@@ -721,25 +899,62 @@ func (e *Engine) handleCLIConn(ctx context.Context, conn net.Conn, peer sshagent
 		e.store.Lock()
 		e.agentSrv.Lock()
 		e.mu.Unlock()
-		_ = e.conn.Notify("event.vault_changed", e.statusPayload())
+		if e.cliAuth != nil {
+			e.cliAuth.RevokeAllSessions()
+		}
+		if e.conn != nil {
+			_ = e.conn.Notify("event.vault_changed", e.statusPayload())
+		}
 		e.writeCLIResp(conn, cliResponse{OK: true, Data: map[string]bool{"locked": true}})
 	case "ssh-list":
 		e.writeCLIResp(conn, cliResponse{OK: true, Data: e.agentSrv.ManagedKeys()})
 	case "list":
-		if err := e.requestUIUnlockForCLI(ctx, fmt.Sprintf("tv list (%s)", peer.Command)); err != nil {
+		policy := e.cliAuth.Policy()
+		if policy == cliauth.PolicyDisabled {
+			logCLIAudit("list", req.Kind, "", peerInfo, policy, cliauth.DecisionDenied, cliauth.ErrCLIDisabled.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: cliauth.ErrCLIDisabled.Error()})
+			return
+		}
+		// Mandatory A3 verification before validating parameters or touching vault state.
+		if err := e.cliAuth.VerifyClient(peerInfo); err != nil {
+			logCLIAudit("list", req.Kind, "", peerInfo, policy, cliauth.DecisionDenied, err.Error())
 			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
 			return
 		}
+		kind := strings.ToLower(strings.TrimSpace(req.Kind))
+		if kind != "" && kind != "password" && kind != "ssh" {
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: fmt.Sprintf("unsupported type filter %q (expected password or ssh)", kind)})
+			return
+		}
+		summary := "列出密码库条目摘要"
+		if kind != "" {
+			summary = fmt.Sprintf("列出 %s 类型条目摘要", kind)
+		}
+		dec, err := e.cliAuth.AuthorizeSensitive(ctx, peerInfo, cliauth.AuthRequest{
+			Command:       "list",
+			ActionSummary: summary,
+			TargetRef:     kind,
+			VaultLocked:   !e.store.IsUnlocked(),
+		}, e.cliPromptFunc())
+		if err != nil {
+			logCLIAudit("list", kind, "", peerInfo, e.cliAuth.Policy(), dec, err.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
+			return
+		}
+		if dec == cliauth.DecisionApproved && e.cliAuth.Policy() == cliauth.PolicyTTYSession && e.conn != nil {
+			_ = e.conn.Notify("event.vault_changed", e.statusPayload())
+		}
+		logCLIAudit("list", kind, "", peerInfo, e.cliAuth.Policy(), dec, "")
 		entries, err := e.store.ListEntries(false)
 		if err != nil {
 			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
 			return
 		}
-		if req.Kind != "" {
+		if kind != "" {
 			var filtered []kdbx.EntrySummary
 			for _, en := range entries {
-				if (req.Kind == "password" && en.Kind == kdbx.EntryKindPassword) ||
-					(req.Kind == "ssh" && en.Kind == kdbx.EntryKindSSHKey) {
+				if (kind == "password" && en.Kind == kdbx.EntryKindPassword) ||
+					(kind == "ssh" && en.Kind == kdbx.EntryKindSSHKey) {
 					filtered = append(filtered, en)
 				}
 			}
@@ -747,24 +962,86 @@ func (e *Engine) handleCLIConn(ctx context.Context, conn net.Conn, peer sshagent
 		}
 		e.writeCLIResp(conn, cliResponse{OK: true, Data: entries})
 	case "get":
-		if err := e.requestUIUnlockForCLI(ctx, fmt.Sprintf("tv get %s", req.Ref)); err != nil {
+		policy := e.cliAuth.Policy()
+		if policy == cliauth.PolicyDisabled {
+			logCLIAudit("get", req.Ref, req.Field, peerInfo, policy, cliauth.DecisionDenied, cliauth.ErrCLIDisabled.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: cliauth.ErrCLIDisabled.Error()})
+			return
+		}
+		// Mandatory A3 verification first to prevent existence-oracle probing.
+		if err := e.cliAuth.VerifyClient(peerInfo); err != nil {
+			logCLIAudit("get", req.Ref, req.Field, peerInfo, policy, cliauth.DecisionDenied, err.Error())
 			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
 			return
 		}
-		uuidStr, err := e.store.FindEntryUUID(req.Ref)
-		if err != nil {
-			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
-			return
-		}
-		sec, err := e.store.GetEntrySecret(uuidStr, time.Now())
-		if err != nil {
-			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
+		ref := strings.TrimSpace(req.Ref)
+		if ref == "" {
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: "missing entry reference"})
 			return
 		}
 		field := strings.ToLower(strings.TrimSpace(req.Field))
 		if field == "" {
 			field = "password"
 		}
+		switch field {
+		case "password", "username", "otp", "totp":
+		default:
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: fmt.Sprintf("unsupported field %q", field)})
+			return
+		}
+
+		targetTitle := ""
+		if summary, ok := e.peekEntrySummary(ref); ok {
+			targetTitle = summary.Title
+			// Block SSH key passphrase export BEFORE prompting or caching a tty_session.
+			if summary.Kind == kdbx.EntryKindSSHKey && field == "password" {
+				errMsg := "SSH key passphrase cannot be exported via CLI; use TermVault SSH Agent instead"
+				logCLIAudit("get", summary.Title, field, peerInfo, policy, cliauth.DecisionDenied, errMsg)
+				e.writeCLIResp(conn, cliResponse{OK: false, Error: errMsg})
+				return
+			}
+		}
+		displayTarget := targetTitle
+		if displayTarget == "" {
+			displayTarget = ref
+		}
+		dec, err := e.cliAuth.AuthorizeSensitive(ctx, peerInfo, cliauth.AuthRequest{
+			Command:       "get",
+			ActionSummary: fmt.Sprintf("读取条目「%s」的 %s", displayTarget, field),
+			TargetTitle:   targetTitle,
+			TargetRef:     ref,
+			Field:         field,
+			VaultLocked:   !e.store.IsUnlocked(),
+		}, e.cliPromptFunc())
+		if err != nil {
+			logCLIAudit("get", displayTarget, field, peerInfo, e.cliAuth.Policy(), dec, err.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
+			return
+		}
+		if dec == cliauth.DecisionApproved && e.cliAuth.Policy() == cliauth.PolicyTTYSession && e.conn != nil {
+			_ = e.conn.Notify("event.vault_changed", e.statusPayload())
+		}
+
+		uuidStr, err := e.store.FindEntryUUID(ref)
+		if err != nil {
+			logCLIAudit("get", displayTarget, field, peerInfo, e.cliAuth.Policy(), dec, err.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
+			return
+		}
+		sec, err := e.store.GetEntrySecret(uuidStr, time.Now())
+		if err != nil {
+			logCLIAudit("get", displayTarget, field, peerInfo, e.cliAuth.Policy(), dec, err.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
+			return
+		}
+		if sec.Kind == kdbx.EntryKindSSHKey && field == "password" {
+			errMsg := "SSH key passphrase cannot be exported via CLI; use TermVault SSH Agent instead"
+			logCLIAudit("get", sec.Title, field, peerInfo, e.cliAuth.Policy(), cliauth.DecisionDenied, errMsg)
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: errMsg})
+			return
+		}
+		logCLIAudit("get", sec.Title, field, peerInfo, e.cliAuth.Policy(), dec, "")
+
 		switch field {
 		case "password":
 			e.writeCLIResp(conn, cliResponse{OK: true, Data: sec.Password})
@@ -776,14 +1053,33 @@ func (e *Engine) handleCLIConn(ctx context.Context, conn net.Conn, peer sshagent
 				return
 			}
 			e.writeCLIResp(conn, cliResponse{OK: true, Data: sec.TOTP.Value})
-		default:
-			e.writeCLIResp(conn, cliResponse{OK: false, Error: fmt.Sprintf("unsupported field %q", field)})
 		}
 	case "backup":
-		if err := e.requestUIUnlockForCLI(ctx, "tv backup"); err != nil {
+		policy := e.cliAuth.Policy()
+		if policy == cliauth.PolicyDisabled {
+			logCLIAudit("backup", "", "", peerInfo, policy, cliauth.DecisionDenied, cliauth.ErrCLIDisabled.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: cliauth.ErrCLIDisabled.Error()})
+			return
+		}
+		if err := e.cliAuth.VerifyClient(peerInfo); err != nil {
+			logCLIAudit("backup", "", "", peerInfo, policy, cliauth.DecisionDenied, err.Error())
 			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
 			return
 		}
+		dec, err := e.cliAuth.AuthorizeSensitive(ctx, peerInfo, cliauth.AuthRequest{
+			Command:       "backup",
+			ActionSummary: "创建密码库快照备份",
+			VaultLocked:   !e.store.IsUnlocked(),
+		}, e.cliPromptFunc())
+		if err != nil {
+			logCLIAudit("backup", "", "", peerInfo, e.cliAuth.Policy(), dec, err.Error())
+			e.writeCLIResp(conn, cliResponse{OK: false, Error: err.Error()})
+			return
+		}
+		if dec == cliauth.DecisionApproved && e.cliAuth.Policy() == cliauth.PolicyTTYSession && e.conn != nil {
+			_ = e.conn.Notify("event.vault_changed", e.statusPayload())
+		}
+		logCLIAudit("backup", "", "", peerInfo, e.cliAuth.Policy(), dec, "")
 		srcPath := e.store.Path()
 		stamp := time.Now().Format("20060102-150405")
 		dst := filepath.Join(filepath.Dir(srcPath), "Backups", fmt.Sprintf("terminal-%s.kdbx", stamp))
@@ -803,7 +1099,18 @@ func (e *Engine) writeCLIResp(conn net.Conn, resp cliResponse) {
 }
 
 func main() {
+	defaultCLIPolicy := strings.TrimSpace(os.Getenv("TERMVAULT_CLI_POLICY"))
+	if !cliauth.IsValidPolicy(defaultCLIPolicy) {
+		defaultCLIPolicy = cliauth.PolicyAlways
+	}
+	defaultSSHPolicy := strings.TrimSpace(os.Getenv("TERMVAULT_SSH_POLICY"))
+	if defaultSSHPolicy != sshagent.PolicyAlwaysConfirm && defaultSSHPolicy != sshagent.PolicySession {
+		defaultSSHPolicy = sshagent.PolicyAlwaysConfirm
+	}
+
 	dataDir := flag.String("data-dir", defaultDataDir(), "TermVault runtime data directory")
+	cliPolicyFlag := flag.String("cli-policy", defaultCLIPolicy, "Initial CLI authorization policy (disabled|always|tty_session)")
+	sshPolicyFlag := flag.String("ssh-policy", defaultSSHPolicy, "Initial SSH agent policy (always|session)")
 	flag.Parse()
 
 	log.SetOutput(os.Stderr)
@@ -813,15 +1120,28 @@ func main() {
 		log.Fatalf("[vaultcore] failed to create data dir %s: %v", *dataDir, err)
 	}
 
+	initCLIPolicy := strings.TrimSpace(*cliPolicyFlag)
+	if !cliauth.IsValidPolicy(initCLIPolicy) {
+		initCLIPolicy = cliauth.PolicyAlways
+	}
+	initSSHPolicy := strings.TrimSpace(*sshPolicyFlag)
+	if initSSHPolicy != sshagent.PolicyAlwaysConfirm && initSSHPolicy != sshagent.PolicySession {
+		initSSHPolicy = sshagent.PolicyAlwaysConfirm
+	}
+
 	eng := &Engine{
 		store:   kdbx.NewVaultStore(),
 		dataDir: *dataDir,
+		cliAuth: cliauth.NewManager(cliauth.Config{
+			Policy:   initCLIPolicy,
+			Verifier: peer.NewClientVerifier().VerifyTVClient,
+		}),
 	}
 	eng.conn = rpc.NewConn(os.Stdin, os.Stdout)
 	eng.agentSrv = sshagent.NewServer(sshagent.Config{
 		SocketPath: filepath.Join(*dataDir, "ssh-agent.sock"),
 		CachePath:  filepath.Join(*dataDir, "public-keys-cache.json"),
-		Policy:     sshagent.PolicySession,
+		Policy:     initSSHPolicy,
 		Authorize:  eng.handleSSHAuthorize,
 	})
 	eng.registerHandlers()
@@ -834,17 +1154,21 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	if err := eng.startCLIServer(ctx); err != nil {
-		log.Fatalf("[vaultcore] failed to start CLI socket: %v", err)
-	}
-	defer func() {
-		if eng.cliLn != nil {
-			_ = eng.cliLn.Close()
-		}
-		_ = os.Remove(filepath.Join(*dataDir, "cli.sock"))
-	}()
+	eng.cliSrvMu.Lock()
+	eng.cliCtx = ctx
+	eng.cliSrvMu.Unlock()
 
-	log.Printf("[vaultcore] ready dataDir=%s", *dataDir)
+	if initCLIPolicy == cliauth.PolicyDisabled {
+		_ = os.Remove(filepath.Join(*dataDir, "cli.sock"))
+		log.Printf("[vaultcore] CLI server disabled at startup (cli.sock not created)")
+	} else {
+		if err := eng.startCLIServer(ctx); err != nil {
+			log.Fatalf("[vaultcore] failed to start CLI socket: %v", err)
+		}
+	}
+	defer eng.stopCLIServer()
+
+	log.Printf("[vaultcore] ready dataDir=%s sshPolicy=%s cliPolicy=%s", *dataDir, initSSHPolicy, initCLIPolicy)
 	if err := eng.conn.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("[vaultcore] RPC loop exited: %v", err)
 	}

@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### 安全
+
+- **加固 `cli.sock` 零信任授权边界**：新增纯 Go 内核级进程溯源与代码签名校验（`core/internal/peer`）及 CLI 授权状态机（`core/internal/cliauth`）。所有非官方 `tv` 二进制直连敏感命令（`list` / `get` / `backup`）在 `vaultcore` 侧一律硬拒绝且不弹窗；禁止通过 `tv get` 导出 SSH 私钥条目的口令；默认策略设为 `always`（每次敏感命令弹窗 + Touch ID 确认，新增 `CLIAuthSheet` 展示调用链与真实路径），设置页同时支持 `disabled`（关闭并删除 `cli.sock`）与 `tty_session`（同交互终端 5 分钟硬 TTL、60 秒超过 5 个唯一条目强制重验、无 TTY 后台进程不走缓存、锁库/换库自动清空及一键撤销）。
+- **SSH Agent 新装默认策略调整为 `always`**：新安装默认每次 SSH 签名均弹出确认与 Touch ID（并在授权窗补充展示调用链与可执行路径），保留已有用户的 `tv.sshPolicy` 配置，并在设置页选择 `session` 时展示风险提示。
+- **统一签名 `tv` CLI 二进制**：`scripts/package-app.sh` 为 `build/tv` 施加与 `TermVault.app` / `vaultcore` 一致的签名与 `<CFBundleIdentifier>.cli` 标识，并执行 `codesign --verify --strict` 校验。
+
 ## [0.1.0] - 2026-12-26
 
 首个公开发布版本，面向 macOS 14+（Apple Silicon `arm64` 与 Intel `x86_64`）。
